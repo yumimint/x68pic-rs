@@ -340,7 +340,7 @@ fn decode_pixel<R: BitReadExt + ?Sized>(
     }
 
     if last_progress < area as usize
-        && let Some(callback) = progress.as_deref_mut()
+        && let Some(callback) = progress
         && callback(hd, palette, &pix, area as usize).is_break()
     {
         return Err(PICError::Cancelled);
@@ -391,7 +391,7 @@ fn decode_chain<R: BitRead + ?Sized>(
 
 /////////////////////////////////////////////////////////////////////////////
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Header {
     pub mtype: u8,
     pub mode: u8,

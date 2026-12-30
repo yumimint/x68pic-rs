@@ -85,6 +85,18 @@ let pic = x68pic::decode(&buf)?;
 let bytes = x68pic::encode(&pic)?;
 ```
 
+## ビューア (x68pic-lightning)
+
+同じリポジトリの `viewer/` に、Python版 x68pic-lightning の移植ビューアがあります。
+デコードしながら上から描かれていく表示、アスペクト補正、partial 表示に対応しています。
+
+```sh
+cargo run -p x68pic-lightning --release -- path/to/pics --pause
+```
+
+キー操作: Esc/Q 終了、Space/→ 次へ（展開中は展開スキップ）、P 一時停止、
+A アスペクト補正切替、F フルスクリーン切替、L 補間切替、M マーク（パスを標準出力へ）。
+
 ## 注意点
 
 - GP インデックスカラーを `encode_rgb8` で作る場合、`palbits` は 5 になります（`RawPIC` を直接組み立てる場合は 0 も可）

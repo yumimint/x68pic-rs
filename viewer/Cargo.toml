@@ -1,0 +1,12 @@
+[package]
+name = "x68pic-lightning"
+version = "0.1.0"
+edition = "2024"
+description = "Fullscreen Sharp X68000 PIC viewer with progressive decoding"
+license = "MIT"
+repository = "https://github.com/yumimint/x68pic-rs"
+
+[dependencies]
+x68pic = { path = ".." }
+winit = "0.30"
+softbuffer = "0.4"
