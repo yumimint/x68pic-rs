@@ -78,10 +78,16 @@ fn pixel_aspect_x68() {
 
 #[test]
 fn pixel_aspect_gp_and_others() {
-    // GP は aw/ah がドット比
+    // GP（統一拡張PIC）mode 0 = 1:1。aw/ah は見ない
     let mut hd = header(15, 15, 512, 512, "");
     hd.aw = 4;
     hd.ah = 3;
+    assert_eq!(pixel_aspect(&hd), Fraction::new(1, 1));
+    // mode 1 = X68K ドット比
+    hd.mode = 1;
+    assert_eq!(pixel_aspect(&hd), Fraction::new(144, 100));
+    // mode 15 = 汎用。aw/ah がドット比
+    hd.mode = 15;
     assert_eq!(pixel_aspect(&hd), Fraction::new(4, 3));
 
     // PC-88VA 640x400 は 5/6、それ以外は正方形

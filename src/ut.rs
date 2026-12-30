@@ -192,15 +192,10 @@ fn x68_dot_aspect(screen: char, freq: char) -> Fraction {
 
 /// 1ドットの縦横比（横/縦）を返す。1なら正方形ドット。
 ///
-/// 判定材料は優先順に、GPヘッダの aw/ah、PIC拡張ヘッダ
-/// （XS/XF/MS/MK/MY/MHY）、機種タイプと解像度からの推定。
+/// 判定材料は優先順に、GP（統一拡張PIC）の mode と aw/ah、
+/// PIC拡張ヘッダ（XS/XF/MS/MK/MY/MHY）、機種タイプと解像度からの推定。
 pub fn pixel_aspect(header: &Header) -> Fraction {
     let ext = parse_extension_header(&header.comment);
-
-    // GP形式は aw/ah にドット比（本当の比率）が入る。デフォルト1:1は正方ドット
-    if header.mtype == 15 && header.aw > 0 && header.ah > 0 {
-        return Fraction::new(header.aw as u32, header.ah as u32);
-    }
 
     // MSX由来のフラグがある場合
     if let Some(ext) = &ext
@@ -219,6 +214,20 @@ pub fn pixel_aspect(header: &Header) -> Fraction {
             aspect = aspect.mul(Fraction::new(424, 512));
         }
         return aspect;
+    }
+
+    // GP（統一拡張PIC）は mode でドット比が決まる (APICG.r のソースより):
+    // mode 0 = 1:1 (正方ドット)、mode 1 = X68K、mode 15 = 汎用で
+    // aw/ah の比率ワードが意味を持つ (APICG 自身は比率ワード未使用)
+    if header.mtype == 15 {
+        return match header.mode {
+            0 => Fraction::new(1, 1),
+            1 => x68_dot_aspect('N', 'H'),
+            _ if header.aw > 0 && header.ah > 0 => {
+                Fraction::new(header.aw as u32, header.ah as u32)
+            }
+            _ => Fraction::new(1, 1),
+        };
     }
 
     match header.mtype {
