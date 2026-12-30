@@ -254,6 +254,10 @@ pub struct Header {
     pub ah: u8,
     pub palbits: u8,
     pub comment: String,
+    /// コメントの生バイト列。Shift_JIS として読めないバイトを含む
+    /// コメント（拡張ヘッダの作者名にゴミが入っている等）も、
+    /// 再エンコードでそのまま書き戻せるよう保持する。
+    pub comment_raw: Vec<u8>,
 }
 
 impl FromBitStreamExt for Header {
@@ -265,9 +269,9 @@ impl FromBitStreamExt for Header {
             return Err(PICError::Invalid("Magic".into()));
         }
 
-        let comment = r.read_until(0x1a)?;
+        let comment_raw = r.read_until(0x1a)?;
         // コメントは Shift_JIS
-        let comment = encoding_rs::SHIFT_JIS.decode(&comment).0.into_owned();
+        let comment = encoding_rs::SHIFT_JIS.decode(&comment_raw).0.into_owned();
         r.read_until(0x00)?; // dummy
         r.read_var::<u8>(8)?; // reserve byte
 
@@ -278,6 +282,7 @@ impl FromBitStreamExt for Header {
             width: r.read_var::<u16>(16)?,
             height: r.read_var::<u16>(16)?,
             comment,
+            comment_raw,
             ..Self::default()
         };
 
@@ -484,6 +489,380 @@ impl RawPIC {
 }
 
 /////////////////////////////////////////////////////////////////////////////
+/// RawPIC を PIC ファイルのバイト列にエンコードする。
+///
+/// `decode` の逆変換。PC-88VA mode2（bpp8・mode の bit1）で縦が偶数の場合は
+/// 16bit 列に詰め直して書く。コメントは Shift_JIS で書かれる。
+pub fn encode(pic: &RawPIC) -> Result<Vec<u8>, PICError> {
+    let hd = &pic.header;
+    let mtype = MType::from_header(hd)?;
+    if hd.mode > 15 {
+        return Err(PICError::Invalid(format!("mode{} is unknown", hd.mode)));
+    }
+    if hd.width == 0 || hd.height == 0 {
+        return Err(PICError::Invalid(format!(
+            "invalid image size {}x{}",
+            hd.width, hd.height
+        )));
+    }
+    if hd.width as u32 * hd.height as u32 > MAX_PIXELS {
+        return Err(PICError::Invalid(format!(
+            "image size {}x{} exceeds limit of {} pixels",
+            hd.width, hd.height, MAX_PIXELS
+        )));
+    }
+    if pic.pixel.len() != hd.width as usize * hd.height as usize {
+        return Err(PICError::Invalid(format!(
+            "pixel count {} does not match {}x{}",
+            pic.pixel.len(),
+            hd.width,
+            hd.height
+        )));
+    }
+
+    // PC-88VA mode2 は 2 行分を 16bit に詰める
+    let mode2 = mtype == MType::PC88(8) && hd.mode & 2 != 0;
+    let (bpp, height, pixels): (u16, u16, Vec<u32>) = if mode2 {
+        if hd.height % 2 != 0 {
+            return Err(PICError::Invalid(
+                "PC-88VA mode2 height must be even".into(),
+            ));
+        }
+        if pic.pixel.iter().any(|&c| c >= 256) {
+            return Err(PICError::Invalid("pixel value out of range".into()));
+        }
+        let packed = pic
+            .pixel
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[0] | (pair[1] << 8))
+            .collect();
+        (16, hd.height / 2, packed)
+    } else {
+        (hd.bpp, hd.height, pic.pixel.clone())
+    };
+
+    // パレットの検証
+    let palette_bits = match mtype {
+        MType::X68(4) | MType::X68(8) => Some(16),
+        MType::GP(4) | MType::GP(8) => {
+            if hd.palbits > 8 {
+                return Err(PICError::Invalid(format!(
+                    "palbits{} is unknown",
+                    hd.palbits
+                )));
+            }
+            Some(palette_bits(hd.palbits))
+        }
+        _ => None,
+    };
+    match palette_bits {
+        Some(bits) => {
+            let expected = 1usize << bpp;
+            if pic.palette.len() != expected {
+                return Err(PICError::Invalid(format!(
+                    "palette length {} does not match {}",
+                    pic.palette.len(),
+                    expected
+                )));
+            }
+            if pic.palette.iter().any(|&c| c >= (1u32 << bits)) {
+                return Err(PICError::Invalid("palette entry out of range".into()));
+            }
+        }
+        None => {
+            if !pic.palette.is_empty() {
+                return Err(PICError::Invalid(
+                    "palette is not needed for direct color".into(),
+                ));
+            }
+        }
+    }
+    if pixels.iter().any(|&c| c >= (1u32 << bpp)) {
+        return Err(PICError::Invalid("pixel value out of range".into()));
+    }
+
+    // コメントは Shift_JIS。生バイト列が comment と対応していれば
+    // そのまま書き戻し（読めないバイトも保持）、そうでなければ
+    // comment を変換する。変換できない文字や終端バイトはエラー。
+    let comment: std::borrow::Cow<[u8]> =
+        if encoding_rs::SHIFT_JIS.decode(&hd.comment_raw).0 == hd.comment {
+            std::borrow::Cow::Borrowed(&hd.comment_raw)
+        } else {
+            let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(&hd.comment);
+            if had_errors {
+                return Err(PICError::Invalid(
+                    "comment cannot be encoded in Shift_JIS".into(),
+                ));
+            }
+            encoded
+        };
+    if comment.contains(&0x1a) || comment.contains(&0x00) {
+        return Err(PICError::Invalid(
+            "comment must not contain 0x1a or 0x00".into(),
+        ));
+    }
+    if comment.len() > MAX_COMMENT_BYTES {
+        return Err(PICError::Invalid("comment too long".into()));
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut w = BitWriter::endian(&mut out, BigEndian);
+        w.write_bytes(b"PIC")?;
+        w.write_bytes(&comment)?;
+        w.write_bytes(&[0x1a, 0x00, 0x00])?; // 終端, dummy, 予約
+        w.write_var::<u8>(4, hd.mode)?;
+        w.write_var::<u8>(4, hd.mtype)?;
+        w.write_var::<u16>(16, bpp)?;
+        w.write_var::<u16>(16, hd.width)?;
+        w.write_var::<u16>(16, height)?;
+        if hd.mtype == 15 {
+            w.write_var::<i16>(16, hd.sx)?;
+            w.write_var::<i16>(16, hd.sy)?;
+            w.write_var::<u8>(8, hd.aw)?;
+            w.write_var::<u8>(8, hd.ah)?;
+            if bpp <= 8 {
+                w.write_var::<u8>(8, hd.palbits)?;
+            }
+        }
+        if let Some(bits) = palette_bits {
+            for &entry in &pic.palette {
+                w.write_var::<u32>(bits, entry)?;
+            }
+        }
+        encode_pixel(&mut w, &pixels, hd.width as usize, height as usize, bpp)?;
+        w.byte_align()?;
+    }
+    Ok(out)
+}
+
+/// RGB8 画像をダイレクトカラーの PIC にエンコードする。
+///
+/// 対応は X68 15/16bit、PC-88VA 8/12/16bit、FM-TOWNS 15bit、
+/// Mac 15bit、GP 12/15/16/24bit。インデックスカラー（減色・パレット生成）と
+/// ディザリングは未対応。GP の sx/sy は -1、aw/ah は 1 になる。
+pub fn encode_rgb8(
+    width: u16,
+    height: u16,
+    rgb: &[u8],
+    mtype: u8,
+    bpp: u16,
+    comment: &str,
+) -> Result<Vec<u8>, PICError> {
+    let kind = MType::new(mtype, bpp)?;
+    if rgb.len() != width as usize * height as usize * 3 {
+        return Err(PICError::Invalid(format!(
+            "rgb length {} does not match {}x{}x3",
+            rgb.len(),
+            width,
+            height
+        )));
+    }
+    let pixel: Vec<u32> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|px| rgb8_to_code(kind, px[0], px[1], px[2]))
+        .collect::<Result<_, _>>()?;
+    let pic = RawPIC {
+        header: Header {
+            mtype,
+            mode: 0,
+            bpp,
+            width,
+            height,
+            sx: -1,
+            sy: -1,
+            aw: 1,
+            ah: 1,
+            palbits: 0,
+            comment: comment.to_string(),
+            ..Header::default()
+        },
+        pixel,
+        palette: Vec::new(),
+    };
+    encode(&pic)
+}
+
+/// 8bit チャネルを bits ビットに丸める
+fn shrink(v: u8, bits: u32) -> u32 {
+    let max = (1u32 << bits) - 1;
+    (v as u32 * max + 127) / 255
+}
+
+fn rgb8_to_code(kind: MType, r: u8, g: u8, b: u8) -> Result<u32, PICError> {
+    Ok(match kind {
+        MType::X68(15) | MType::FMT(15) | MType::GP(15) => {
+            (shrink(g, 5) << 10) | (shrink(r, 5) << 5) | shrink(b, 5)
+        }
+        MType::MAC(15) => (shrink(r, 5) << 10) | (shrink(g, 5) << 5) | shrink(b, 5),
+        MType::X68(16) | MType::GP(16) => {
+            // 各チャネル 6bit値 (v<<1)|i に最も近くなるよう v と共通の i を選ぶ
+            let target = [shrink(r, 6), shrink(g, 6), shrink(b, 6)];
+            let weights = [0.299f32, 0.587, 0.114];
+            let mut best: Option<(f32, u32, [u32; 3])> = None;
+            for i in 0..=1u32 {
+                let mut fields = [0u32; 3];
+                let mut error = 0f32;
+                for ch in 0..3 {
+                    // round((target - i) / 2)（偶数丸め）を 0..=31 に収める
+                    let d = target[ch] as i32 - i as i32;
+                    let v = if d % 2 != 0 && (d / 2) % 2 != 0 {
+                        d / 2 + 1
+                    } else {
+                        d / 2
+                    };
+                    let v = v.clamp(0, 31) as u32;
+                    fields[ch] = v;
+                    let d = (2 * v + i) as f32 - target[ch] as f32;
+                    error += weights[ch] * d * d;
+                }
+                if best.is_none_or(|(e, _, _)| error < e) {
+                    best = Some((error, i, fields));
+                }
+            }
+            let (_, i, [rv, gv, bv]) = best.unwrap();
+            (gv << 11) | (rv << 6) | (bv << 1) | i
+        }
+        MType::PC88(8) => (shrink(g, 3) << 5) | (shrink(r, 3) << 2) | shrink(b, 2),
+        MType::PC88(12) | MType::GP(12) => (shrink(g, 4) << 8) | (shrink(r, 4) << 4) | shrink(b, 4),
+        MType::PC88(16) => (shrink(g, 6) << 10) | (shrink(r, 5) << 5) | shrink(b, 5),
+        MType::GP(24) => ((g as u32) << 16) | ((r as u32) << 8) | b as u32,
+        _ => {
+            return Err(PICError::Invalid(
+                "indexed color is not supported by encode_rgb8".into(),
+            ));
+        }
+    })
+}
+
+fn encode_pixel<W: BitWriteExt + ?Sized>(
+    w: &mut W,
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    bpp: u16,
+) -> io::Result<()> {
+    // 変化点にフラグを立てる
+    let mut flag = vec![false; pixels.len()];
+    let mut changes = Vec::new();
+    let mut c = 0u32;
+    for (i, &pc) in pixels.iter().enumerate() {
+        if pc != c {
+            c = pc;
+            flag[i] = true;
+            changes.push(i);
+        }
+    }
+
+    let mut cc = ColorCache::<u32>::new();
+    let mut last: i32 = -1;
+    for i in changes {
+        if !flag[i] {
+            continue; // 連鎖で処理済み
+        }
+        w.write_wyle((i as i32 - last) as u32)?;
+        last = i as i32;
+        write_color(w, &mut cc, bpp, pixels[i])?;
+        encode_chain(w, pixels, width, height, &mut flag, i)?;
+    }
+    w.write_wyle((pixels.len() as i32 - last) as u32)?;
+    Ok(())
+}
+
+fn write_color<W: BitWrite + ?Sized>(
+    w: &mut W,
+    cc: &mut ColorCache<u32>,
+    bpp: u16,
+    color: u32,
+) -> io::Result<()> {
+    if bpp > 8 {
+        match cc.check(color) {
+            Some(index) => {
+                w.write_bit(true)?;
+                w.write_var::<u8>(7, index)?;
+            }
+            None => {
+                w.write_bit(false)?;
+                w.write_var::<u32>(bpp as u32, color)?;
+            }
+        }
+    } else {
+        w.write_var::<u32>(bpp as u32, color)?;
+    }
+    Ok(())
+}
+
+fn encode_chain<W: BitWrite + ?Sized>(
+    w: &mut W,
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    flag: &mut [bool],
+    i: usize,
+) -> io::Result<()> {
+    let c = pixels[i];
+    let (start_y, start_x) = (i / width, i % width);
+    let mut chain: Vec<i32> = Vec::new();
+
+    let (mut x, mut y) = (start_x as i32, start_y + 1);
+    while y < height {
+        let base = y * width;
+        let mut found = None;
+        for dx in [0, -1, 1, -2, 2] {
+            let ix = x + dx;
+            if ix >= 0
+                && (ix as usize) < width
+                && flag[base + ix as usize]
+                && pixels[base + ix as usize] == c
+            {
+                found = Some(dx);
+                x = ix;
+                y += 1;
+                break;
+            }
+        }
+        match found {
+            Some(dx) => chain.push(dx),
+            None => break,
+        }
+        // 連鎖が512(の倍数)ラインを超えないための制限
+        if y % 512 == 0 {
+            break;
+        }
+    }
+
+    if chain.is_empty() {
+        w.write_bit(false)?; // 連鎖ナシ
+        return Ok(());
+    }
+    w.write_bit(true)?; // 連鎖あります
+
+    // dx からコードを参照するリスト (ビット数, コード)
+    let chain_code = |dx: i32| match dx {
+        0 => (2, 0b10),
+        1 => (2, 0b11),
+        2 => (4, 0b0011),
+        -2 => (4, 0b0010),
+        -1 => (2, 0b01),
+        _ => unreachable!(),
+    };
+    let (mut x, mut y) = (start_x as i32, start_y);
+    for dx in chain {
+        x += dx;
+        y += 1;
+        flag[y * width + x as usize] = false;
+        let (bits, code) = chain_code(dx);
+        w.write_var::<u32>(bits, code)?;
+    }
+    w.write_var::<u32>(3, 0)?; // 00-0 連鎖情報終わり
+    Ok(())
+}
+
+/////////////////////////////////////////////////////////////////////////////
 
 pub trait BitReadExt: BitRead {
     fn read_until(&mut self, sentinel: u8) -> Result<Vec<u8>, io::Error> {
@@ -580,7 +959,6 @@ impl<T: Default + PartialEq + Copy> ColorCache<T> {
         self.color[i]
     }
 
-    #[allow(dead_code)] // エンコード実装で使う
     pub fn check(&mut self, color: T) -> Option<u8> {
         for (i, c) in self.color.iter().enumerate() {
             if *c == color {
