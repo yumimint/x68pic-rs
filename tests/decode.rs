@@ -639,7 +639,7 @@ fn decode_with_progress_calls() {
     let buf = PicSpec::new(X68, 15, 8, 8).build(&pixels);
 
     let mut calls: Vec<usize> = Vec::new();
-    let pic = x68pic::decode_with_progress(&buf, 0, |hd, palette, pix, done| {
+    let pic = x68pic::decode_with_progress(&buf, 0, false, |hd, palette, pix, done| {
         assert_eq!(hd.width, 8);
         assert!(palette.is_empty());
         assert_eq!(pix.len(), 64);
@@ -662,7 +662,7 @@ fn decode_with_progress_step() {
     let pixels = vec![G5_RED; 64];
     let buf = PicSpec::new(X68, 15, 8, 8).build(&pixels);
     let mut calls = Vec::new();
-    x68pic::decode_with_progress(&buf, 16, |_, _, _, done| {
+    x68pic::decode_with_progress(&buf, 16, false, |_, _, _, done| {
         calls.push(done);
         ControlFlow::Continue(())
     })
@@ -677,7 +677,7 @@ fn decode_with_progress_cancel() {
     use std::ops::ControlFlow;
     let pixels: Vec<u32> = (0..256).map(|i| (i * 499) % 32768).collect();
     let buf = PicSpec::new(X68, 15, 16, 16).build(&pixels);
-    let result = x68pic::decode_with_progress(&buf, 0, |_, _, _, done| {
+    let result = x68pic::decode_with_progress(&buf, 0, false, |_, _, _, done| {
         if done >= 32 {
             ControlFlow::Break(())
         } else {
@@ -696,7 +696,7 @@ fn decode_with_progress_palette_and_rgb() {
     spec.palette = Some((pal, 16));
     let buf = spec.build(&[1; 16]);
     let mut seen_palette = false;
-    let pic = x68pic::decode_with_progress(&buf, 0, |hd, palette, pix, done| {
+    let pic = x68pic::decode_with_progress(&buf, 0, false, |hd, palette, pix, done| {
         if done == 16 {
             seen_palette = palette.len() == 16;
             let rgb = x68pic::pixels_to_rgb8(hd, palette, pix);
@@ -707,4 +707,59 @@ fn decode_with_progress_palette_and_rgb() {
     .unwrap();
     assert!(seen_palette);
     assert_eq!(pic.to_rgb8()[..3], [255, 255, 255]);
+}
+
+#[test]
+fn decode_partial_truncated() {
+    let pixels: Vec<u32> = (0..256).map(|i| (i * 499) % 32768).collect();
+    let buf = PicSpec::new(X68, 15, 16, 16).build(&pixels);
+    let cut = &buf[..buf.len() / 2];
+    // 通常デコードはエラー
+    assert!(x68pic::decode(cut).is_err());
+    // partial は読めたところまで返し、残りは0
+    let pic = x68pic::decode_partial(cut).unwrap();
+    assert!(pic.truncated);
+    assert_eq!(pic.pixel.len(), 256);
+    let read = pic
+        .pixel
+        .iter()
+        .zip(&pixels)
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(read > 0 && read < 256, "read={read}");
+    assert!(pic.pixel[read..].iter().all(|&c| c == 0));
+    // 完全なファイルでは truncated=false
+    let pic = x68pic::decode_partial(&buf).unwrap();
+    assert!(!pic.truncated);
+    assert_eq!(pic.pixel, pixels);
+}
+
+#[test]
+fn decode_partial_truncated_palette() {
+    let mut spec = PicSpec::new(X68, 8, 4, 4);
+    spec.palette = Some(((0..256).collect(), 16));
+    let buf = spec.build(&[1; 16]);
+    // ヘッダ直後で切る（パレットの途中）
+    let pic = x68pic::decode_partial(&buf[..40]).unwrap();
+    assert!(pic.truncated);
+    assert_eq!(pic.palette.len(), 256);
+    assert!(pic.pixel.iter().all(|&c| c == 0));
+    // ヘッダ自体が読めなければエラー
+    assert!(x68pic::decode_partial(&buf[..5]).is_err());
+}
+
+#[test]
+fn decode_with_progress_partial() {
+    use std::ops::ControlFlow;
+    let pixels: Vec<u32> = (0..256).map(|i| (i * 499) % 32768).collect();
+    let buf = PicSpec::new(X68, 15, 16, 16).build(&pixels);
+    let cut = &buf[..buf.len() / 2];
+    let mut last_done = 0;
+    let pic = x68pic::decode_with_progress(cut, 0, true, |_, _, _, done| {
+        last_done = done;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert!(pic.truncated);
+    assert_eq!(last_done, 256);
 }

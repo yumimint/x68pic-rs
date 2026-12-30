@@ -111,12 +111,19 @@ fn read_palette<R: BitReadExt + ?Sized>(
     r: &mut R,
     n: usize,
     bits: u32,
-) -> Result<Vec<u32>, io::Error> {
-    let mut pal = Vec::with_capacity(n);
-    for _ in 0..n {
-        pal.push(r.read_var::<u32>(bits)?);
+    partial: bool,
+) -> Result<(Vec<u32>, bool), PICError> {
+    let mut pal = vec![0u32; n];
+    for entry in pal.iter_mut() {
+        match r.read_var::<u32>(bits) {
+            Ok(v) => *entry = v,
+            Err(e) if partial && e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok((pal, true));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(pal)
+    Ok((pal, false))
 }
 
 #[inline]
@@ -143,7 +150,15 @@ fn strip_e5_prefix(buf: &[u8]) -> &[u8] {
 }
 
 pub fn decode(buf: &[u8]) -> Result<RawPIC, PICError> {
-    decode_inner(buf, 0, None)
+    decode_inner(buf, 0, false, None)
+}
+
+/// 途中で切れている PIC でも、読めたところまでデコードして返す。
+///
+/// 読めなかった残りは 0 で埋まり、`RawPIC::truncated` が true になる。
+/// ヘッダ自体が読めない場合はエラー。
+pub fn decode_partial(buf: &[u8]) -> Result<RawPIC, PICError> {
+    decode_inner(buf, 0, true, None)
 }
 
 /// 進捗コールバック付きでデコードする。ビューアの逐次表示用。
@@ -157,17 +172,21 @@ pub fn decode(buf: &[u8]) -> Result<RawPIC, PICError> {
 /// コールバックが `ControlFlow::Break(())` を返すと中断し、
 /// `Err(PICError::Cancelled)` を返す。
 ///
+/// `partial` が true なら、途中で切れていても読めたところまで返す
+/// （`decode_partial` 参照）。
+///
 /// PC-88VA mode2 では、コールバック時点の header/pixels は
 /// 詰め直し前（bpp16・縦は半分）のものになる。最終結果は `decode` と同じ。
 pub fn decode_with_progress<F>(
     buf: &[u8],
     progress_step: usize,
+    partial: bool,
     mut progress: F,
 ) -> Result<RawPIC, PICError>
 where
     F: FnMut(&Header, &[u32], &[u32], usize) -> std::ops::ControlFlow<()>,
 {
-    decode_inner(buf, progress_step, Some(&mut progress))
+    decode_inner(buf, progress_step, partial, Some(&mut progress))
 }
 
 type ProgressFn<'a> = dyn FnMut(&Header, &[u32], &[u32], usize) -> std::ops::ControlFlow<()> + 'a;
@@ -175,6 +194,7 @@ type ProgressFn<'a> = dyn FnMut(&Header, &[u32], &[u32], usize) -> std::ops::Con
 fn decode_inner(
     buf: &[u8],
     progress_step: usize,
+    partial: bool,
     progress: Option<&mut ProgressFn<'_>>,
 ) -> Result<RawPIC, PICError> {
     let buf = strip_e5_prefix(buf);
@@ -182,15 +202,21 @@ fn decode_inner(
 
     let mut hd = Header::from_reader(&mut r)?;
     let mtype = MType::from_header(&hd)?;
-    let palette = match mtype {
-        MType::X68(4) => read_palette(&mut r, 16, 16)?,
-        MType::X68(8) => read_palette(&mut r, 256, 16)?,
+    let (palette, palette_truncated) = match mtype {
+        MType::X68(4) => read_palette(&mut r, 16, 16, partial)?,
+        MType::X68(8) => read_palette(&mut r, 256, 16, partial)?,
         // palbits=0 は X68 ネイティブの g5r5b5i1 (16bit)
-        MType::GP(4) => read_palette(&mut r, 16, palette_bits(hd.palbits))?,
-        MType::GP(8) => read_palette(&mut r, 256, palette_bits(hd.palbits))?,
-        _ => Vec::new(),
+        MType::GP(4) => read_palette(&mut r, 16, palette_bits(hd.palbits), partial)?,
+        MType::GP(8) => read_palette(&mut r, 256, palette_bits(hd.palbits), partial)?,
+        _ => (Vec::new(), false),
     };
-    let mut pixel = decode_pixel(&mut r, &hd, &palette, progress_step, progress)?;
+    let (mut pixel, pixel_truncated) = if palette_truncated {
+        // パレットの途中で切れたらピクセルは読めない
+        (vec![0u32; hd.width as usize * hd.height as usize], true)
+    } else {
+        decode_pixel(&mut r, &hd, &palette, progress_step, partial, progress)?
+    };
+    let truncated = palette_truncated || pixel_truncated;
 
     // PC-88VAの「一見64K色、実は256色」モード。
     // 16bit列をバイト列として見直し、縦2倍の256色画像にする。
@@ -210,6 +236,7 @@ fn decode_inner(
         header: hd,
         pixel,
         palette,
+        truncated,
     })
 }
 
@@ -222,8 +249,9 @@ fn decode_pixel<R: BitReadExt + ?Sized>(
     hd: &Header,
     palette: &[u32],
     progress_step: usize,
+    partial: bool,
     mut progress: Option<&mut ProgressFn<'_>>,
-) -> Result<Vec<u32>, PICError> {
+) -> Result<(Vec<u32>, bool), PICError> {
     let area = hd.width as i32 * hd.height as i32;
     let mut pix = vec![0u32; area as usize];
     let mut flag = vec![false; area as usize];
@@ -244,10 +272,25 @@ fn decode_pixel<R: BitReadExt + ?Sized>(
 
     let mut i: i32 = -1;
     let mut c = 0u32;
+    let mut truncated = false;
+
+    // partial 時は EOF で打ち切って読めたところまで返す
+    macro_rules! try_read {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) if partial && e.kind() == io::ErrorKind::UnexpectedEof => {
+                    truncated = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+    }
 
     loop {
         // read length
-        let n = r.read_wyle()? as i64 - 1;
+        let n = try_read!(r.read_wyle()) as i64 - 1;
         // 壊れたデータで長さが画像を超えても、末尾で止める
         let iend = (i as i64 + n).min(area as i64 - 1) as i32;
 
@@ -263,29 +306,23 @@ fn decode_pixel<R: BitReadExt + ?Sized>(
 
         i += 1;
         if i >= area {
-            if last_progress < area as usize
-                && let Some(callback) = progress.as_deref_mut()
-                && callback(hd, palette, &pix, area as usize).is_break()
-            {
-                return Err(PICError::Cancelled);
-            }
-            break Ok(pix);
+            break;
         }
 
         // read color
         if hd.bpp > 8 {
-            c = match r.read_bit()? {
-                true => cc.get(r.read_var::<u8>(7)?),
-                false => cc.put(r.read_var::<u32>(hd.bpp as u32)?),
+            c = match try_read!(r.read_bit()) {
+                true => cc.get(try_read!(r.read_var::<u8>(7))),
+                false => cc.put(try_read!(r.read_var::<u32>(hd.bpp as u32))),
             };
         } else {
-            c = r.read_var::<u32>(hd.bpp as u32)?
+            c = try_read!(r.read_var::<u32>(hd.bpp as u32));
         }
         pix[i as usize] = c;
 
         // expand chain
-        if r.read_bit()? {
-            decode_chain(r, i, &mut pix, &mut flag, hd)?;
+        if try_read!(r.read_bit()) {
+            try_read!(decode_chain(r, i, &mut pix, &mut flag, hd));
         }
 
         if let Some(callback) = progress.as_deref_mut() {
@@ -301,6 +338,14 @@ fn decode_pixel<R: BitReadExt + ?Sized>(
             }
         }
     }
+
+    if last_progress < area as usize
+        && let Some(callback) = progress.as_deref_mut()
+        && callback(hd, palette, &pix, area as usize).is_break()
+    {
+        return Err(PICError::Cancelled);
+    }
+    Ok((pix, truncated))
 }
 
 fn decode_chain<R: BitRead + ?Sized>(
@@ -585,6 +630,8 @@ pub struct RawPIC {
     pub header: Header,
     pub pixel: Vec<u32>,
     pub palette: Vec<u32>,
+    /// partial デコードで途中で切れていた場合に true
+    pub truncated: bool,
 }
 
 impl RawPIC {
@@ -856,6 +903,7 @@ pub fn encode_rgb8_dither(
         },
         pixel,
         palette,
+        truncated: false,
     };
     encode(&pic)
 }

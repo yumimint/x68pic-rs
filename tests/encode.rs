@@ -23,6 +23,7 @@ fn pic(mtype: u8, bpp: u16, width: u16, height: u16, pixel: Vec<u32>) -> RawPIC 
         },
         pixel,
         palette: Vec::new(),
+        truncated: false,
     }
 }
 
