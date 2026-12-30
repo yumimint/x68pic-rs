@@ -2,7 +2,14 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+use bitstream_io::{BigEndian, BitRead, BitReader, BitWrite, BitWriter, Endianness};
+
 /////////////////////////////////////////////////////////////////////////////
+
+/// 壊れたヘッダで巨大な配列を確保しないための上限 (8192x8192)
+pub const MAX_PIXELS: u32 = 64 * 1024 * 1024;
+/// コメントとして読み込む最大バイト数
+pub const MAX_COMMENT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub enum PICError {
@@ -38,35 +45,40 @@ impl From<std::io::Error> for PICError {
 
 ////////////////////////////////////////////////////////////////////////////
 
-#[repr(u8)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MType {
     X68(u8),
     PC88(u8),
     FMT(u8),
     MAC(u8),
-    GP(u8) = 15,
+    GP(u8),
 }
 
 impl MType {
     pub fn new(mtype: u8, bpp: u16) -> Result<Self, PICError> {
-        let bpp = match bpp {
-            4 => bpp as u8,
-            8 => bpp as u8,
-            12 => bpp as u8,
-            15 => bpp as u8,
-            16 => bpp as u8,
-            24 => bpp as u8,
-            _ => return Err(PICError::Invalid(format!("bpp{}", bpp))),
+        // 機種ごとに存在する bpp だけを受け付ける
+        let valid: &[u16] = match mtype {
+            0 => &[4, 8, 15, 16],          // X68000
+            1 => &[8, 12, 16],             // PC-88VA
+            2 => &[15],                    // FM-TOWNS
+            3 => &[15],                    // Mac
+            15 => &[4, 8, 12, 15, 16, 24], // GP
+            _ => return Err(PICError::Invalid(format!("machine type:{}", mtype))),
         };
-        match mtype {
-            0 => Ok(Self::X68(bpp)),
-            1 => Ok(Self::PC88(bpp)),
-            2 => Ok(Self::FMT(bpp)),
-            3 => Ok(Self::MAC(bpp)),
-            15 => Ok(Self::GP(bpp)),
-            _ => Err(PICError::Invalid(format!("machine type:{}", mtype))),
+        if !valid.contains(&bpp) {
+            return Err(PICError::Invalid(format!(
+                "bpp{} is unknown on machine type:{}",
+                bpp, mtype
+            )));
         }
+        let bpp = bpp as u8;
+        Ok(match mtype {
+            0 => Self::X68(bpp),
+            1 => Self::PC88(bpp),
+            2 => Self::FMT(bpp),
+            3 => Self::MAC(bpp),
+            _ => Self::GP(bpp),
+        })
     }
 
     pub fn from_header(hd: &Header) -> Result<Self, PICError> {
@@ -76,23 +88,14 @@ impl MType {
 
 /////////////////////////////////////////////////////////////////////////////
 
-#[derive(Debug)]
-enum Pix {
-    P8(Vec<u8>),
-    P16(Vec<u16>),
-    P32(Vec<u32>),
-}
-
-/////////////////////////////////////////////////////////////////////////////
-
-fn read_palette<T, R>(r: &mut R, n: usize, bits: u8) -> Result<Vec<T>, io::Error>
-where
-    T: bitstream_io::Integer,
-    R: BitReadExt + ?Sized,
-{
-    let mut pal: Vec<T> = Vec::new();
-    for _i in 0..n {
-        pal.push(r.read_var::<T>(bits as u32)?);
+fn read_palette<R: BitReadExt + ?Sized>(
+    r: &mut R,
+    n: usize,
+    bits: u32,
+) -> Result<Vec<u32>, io::Error> {
+    let mut pal = Vec::with_capacity(n);
+    for _ in 0..n {
+        pal.push(r.read_var::<u32>(bits)?);
     }
     Ok(pal)
 }
@@ -102,49 +105,65 @@ fn unravel_index(i: i32, w: u16) -> (i32, i32) {
     (i % (w as i32), i / (w as i32))
 }
 
-pub fn decode(buf: &Vec<u8>) -> Result<RawPIC, PICError> {
-    use bitstream_io::BigEndian;
-    use std::io::Cursor;
+pub fn decode(buf: &[u8]) -> Result<RawPIC, PICError> {
+    // 削除ファイルの痕跡などで先頭に 0xE5 が付いたPICを救済する
+    let buf = match buf {
+        [0xe5, b'P', b'I', b'C', ..] => &buf[1..],
+        _ => buf,
+    };
+    let mut r = BitReader::endian(buf, BigEndian);
 
-    let mut r = BitReader::endian(Cursor::new(&buf), BigEndian);
-
-    let hd = Header::from_reader(&mut r)?;
+    let mut hd = Header::from_reader(&mut r)?;
     let mtype = MType::from_header(&hd)?;
-    let rawpal = match mtype {
+    let palette = match mtype {
         MType::X68(4) => read_palette(&mut r, 16, 16)?,
         MType::X68(8) => read_palette(&mut r, 256, 16)?,
-        MType::GP(4) => read_palette(&mut r, 16, hd.palbits * 3)?,
-        MType::GP(8) => read_palette(&mut r, 256, hd.palbits * 3)?,
+        // palbits=0 は X68 ネイティブの g5r5b5i1 (16bit)
+        MType::GP(4) => read_palette(&mut r, 16, palette_bits(hd.palbits))?,
+        MType::GP(8) => read_palette(&mut r, 256, palette_bits(hd.palbits))?,
         _ => Vec::new(),
     };
-    let rawpix = decode_pixel(&mut r, &hd)?;
+    let mut pixel = decode_pixel(&mut r, &hd)?;
+
+    // PC-88VAの「一見64K色、実は256色」モード。
+    // 16bit列をバイト列として見直し、縦2倍の256色画像にする。
+    if mtype == MType::PC88(16) && hd.mode & 2 != 0 {
+        if hd.height > u16::MAX / 2 {
+            return Err(PICError::Invalid(format!(
+                "mode2 height {} is too large",
+                hd.height
+            )));
+        }
+        pixel = pixel.iter().flat_map(|c| [c & 0xff, c >> 8]).collect();
+        hd.height *= 2;
+        hd.bpp = 8;
+    }
+
     Ok(RawPIC {
         header: hd,
-        pixel: rawpix,
-        palette: rawpal,
+        pixel,
+        palette,
     })
 }
 
-fn decode_pixel<T, R>(r: &mut R, hd: &Header) -> Result<Vec<T>, io::Error>
-where
-    T: Default + Copy + PartialEq + std::fmt::Debug + bitstream_io::Integer,
-    R: BitReadExt + ?Sized,
-{
+fn palette_bits(palbits: u8) -> u32 {
+    if palbits == 0 { 16 } else { palbits as u32 * 3 }
+}
+
+fn decode_pixel<R: BitReadExt + ?Sized>(r: &mut R, hd: &Header) -> Result<Vec<u32>, io::Error> {
     let area = hd.width as i32 * hd.height as i32;
-    let mut pix = vec![T::default(); area as usize];
+    let mut pix = vec![0u32; area as usize];
     let mut flag = vec![false; area as usize];
-    let mut cc = ColorCache::<T>::new();
+    let mut cc = ColorCache::<u32>::new();
 
     let mut i: i32 = -1;
-    let mut c = T::default();
+    let mut c = 0u32;
 
     loop {
         // read length
-        let n: i32 = r.read_wyle()? as i32 - 1;
-        let mut iend = i + n;
-        if iend > area {
-            iend = area;
-        }
+        let n = r.read_wyle()? as i64 - 1;
+        // 壊れたデータで長さが画像を超えても、末尾で止める
+        let iend = (i as i64 + n).min(area as i64 - 1) as i32;
 
         // fill color
         while i < iend {
@@ -165,31 +184,27 @@ where
         if hd.bpp > 8 {
             c = match r.read_bit()? {
                 true => cc.get(r.read_var::<u8>(7)?),
-                false => cc.put(r.read_var::<T>(hd.bpp as u32)?),
+                false => cc.put(r.read_var::<u32>(hd.bpp as u32)?),
             };
         } else {
-            c = r.read_var::<T>(hd.bpp as u32)?
+            c = r.read_var::<u32>(hd.bpp as u32)?
         }
         pix[i as usize] = c;
 
         // expand chain
         if r.read_bit()? {
-            decode_chain(r, i, &mut pix, &mut flag, &hd)?;
+            decode_chain(r, i, &mut pix, &mut flag, hd)?;
         }
     }
 }
 
-fn decode_chain<T, R>(
+fn decode_chain<R: BitRead + ?Sized>(
     r: &mut R,
     i: i32,
-    pix: &mut Vec<T>,
-    flag: &mut Vec<bool>,
+    pix: &mut [u32],
+    flag: &mut [bool],
     hd: &Header,
-) -> Result<(), io::Error>
-where
-    T: Default + PartialEq + Copy + std::fmt::Debug,
-    R: BitRead + ?Sized,
-{
+) -> Result<(), io::Error> {
     let c = pix[i as usize];
     let (mut x, mut y) = unravel_index(i, hd.width);
     let mut j = i;
@@ -214,8 +229,8 @@ where
         x += dx;
         y += 1;
 
+        // 破損データ対策。範囲外は書かず、反対側にも回り込ませない
         if y >= hd.height as i32 || x < 0 || x >= hd.width as i32 {
-            dbg!((x, y, c, hd.width, hd.height));
             continue;
         }
         flag[j as usize] = true;
@@ -239,7 +254,6 @@ pub struct Header {
     pub ah: u8,
     pub palbits: u8,
     pub comment: String,
-    // pub comment: Vec<u8>,
 }
 
 impl FromBitStreamExt for Header {
@@ -252,7 +266,8 @@ impl FromBitStreamExt for Header {
         }
 
         let comment = r.read_until(0x1a)?;
-        let comment: String = String::from_utf8_lossy(&comment).into_owned();
+        // コメントは Shift_JIS
+        let comment = encoding_rs::SHIFT_JIS.decode(&comment).0.into_owned();
         r.read_until(0x00)?; // dummy
         r.read_var::<u8>(8)?; // reserve byte
 
@@ -262,9 +277,24 @@ impl FromBitStreamExt for Header {
             bpp: r.read_var::<u16>(16)?,
             width: r.read_var::<u16>(16)?,
             height: r.read_var::<u16>(16)?,
-            comment: comment,
+            comment,
             ..Self::default()
         };
+
+        // 機種×bpp の組み合わせと寸法をここで検証する
+        MType::from_header(&hd)?;
+        if hd.width == 0 || hd.height == 0 {
+            return Err(PICError::Invalid(format!(
+                "invalid image size {}x{}",
+                hd.width, hd.height
+            )));
+        }
+        if hd.width as u32 * hd.height as u32 > MAX_PIXELS {
+            return Err(PICError::Invalid(format!(
+                "image size {}x{} exceeds limit of {} pixels",
+                hd.width, hd.height, MAX_PIXELS
+            )));
+        }
 
         if hd.mtype == 15 {
             hd.sx = r.read_var::<i16>(16)?;
@@ -273,6 +303,12 @@ impl FromBitStreamExt for Header {
             hd.ah = r.read_var::<u8>(8)?;
             if hd.bpp <= 8 {
                 hd.palbits = r.read_var::<u8>(8)?;
+                if hd.palbits > 8 {
+                    return Err(PICError::Invalid(format!(
+                        "palbits{} is unknown",
+                        hd.palbits
+                    )));
+                }
             }
         }
         Ok(hd)
@@ -280,229 +316,159 @@ impl FromBitStreamExt for Header {
 }
 
 /////////////////////////////////////////////////////////////////////////////
+/// 色コードから RGB8 への展開。
+// 各チャネルは round(v / max * 255) で 8bit 化する（Python版と同じ）。
+fn expand(v: u32, bits: u32) -> u8 {
+    let max = (1u32 << bits) - 1;
+    ((v * 255 + max / 2) / max) as u8
+}
 
-///
-///
-///
-fn index_to_rgb8<T>(pix: &Vec<T>, clut: &Vec<u8>) -> Vec<u8>
-where
-    T: Copy + Into<u32>,
-{
+fn to_rgb8_with<F: Fn(u32) -> [u8; 3]>(pix: &[u32], f: F) -> Vec<u8> {
     let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let j = Into::<u32>::into(*c) as usize * 3;
-        data[i + 0] = clut[j + 0];
-        data[i + 1] = clut[j + 1];
-        data[i + 2] = clut[j + 2];
-        i += 3;
+    for (dst, &c) in data.as_chunks_mut::<3>().0.iter_mut().zip(pix) {
+        dst.copy_from_slice(&f(c));
     }
     data
+}
+
+fn index_to_rgb8(pix: &[u32], clut: &[u8]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        let j = c as usize * 3;
+        match clut.get(j..j + 3) {
+            Some(rgb) => [rgb[0], rgb[1], rgb[2]],
+            None => [0, 0, 0],
+        }
+    })
 }
 
 /// X68000, FM-TOWNS, GP 32768
-///
-///
-fn g5r5b5_to_rgb8(pix: &Vec<u32>) -> Vec<u8> {
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let g = ((*c & 0b11111_00000_00000) >> 10) as u8;
-        let r = ((*c & 0b00000_11111_00000) >> 5) as u8;
-        let b = ((*c & 0b00000_00000_11111) >> 0) as u8;
-        data[i + 0] = (r << 3) | (r >> 2);
-        data[i + 1] = (g << 3) | (g >> 2);
-        data[i + 2] = (b << 3) | (b >> 2);
-        i += 3;
-    }
-    data
+fn g5r5b5_to_rgb8(pix: &[u32]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        [
+            expand((c >> 5) & 0x1f, 5),
+            expand((c >> 10) & 0x1f, 5),
+            expand(c & 0x1f, 5),
+        ]
+    })
 }
 
 /// MAC 32768
-///
-///
-fn r5g5b5_to_rgb8(pix: &Vec<u32>) -> Vec<u8> {
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let r = ((*c & 0b11111_00000_00000) >> 10) as u8;
-        let g = ((*c & 0b00000_11111_00000) >> 5) as u8;
-        let b = ((*c & 0b00000_00000_11111) >> 0) as u8;
-        data[i + 0] = (r << 3) | (r >> 2);
-        data[i + 1] = (g << 3) | (g >> 2);
-        data[i + 2] = (b << 3) | (b >> 2);
-        i += 3;
-    }
-    data
+fn r5g5b5_to_rgb8(pix: &[u32]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        [
+            expand((c >> 10) & 0x1f, 5),
+            expand((c >> 5) & 0x1f, 5),
+            expand(c & 0x1f, 5),
+        ]
+    })
 }
 
-/// X68000 65536
-///
-///
-fn g5r5b5i1_to_rgb8(pix: &Vec<u32>) -> Vec<u8> {
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let g = ((*c & 0b11111_00000_00000_0) >> 11) as u8;
-        let r = ((*c & 0b00000_11111_00000_0) >> 6) as u8;
-        let b = ((*c & 0b00000_00000_11111_0) >> 1) as u8;
-        let mut m = (*c & 1) as u8;
-        m |= (m << 2) | (m << 1);
-        data[i + 0] = (r << 3) | ((r >> 2) & m);
-        data[i + 1] = (g << 3) | ((g >> 2) & m);
-        data[i + 2] = (b << 3) | ((b >> 2) & m);
-        i += 3;
-    }
-    data
+/// X68000 65536。
+/// 輝度ビット i により各チャネルは 5bit値の2倍+i（6bit相当）になる。
+fn g5r5b5i1_to_rgb8(pix: &[u32]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        let i = c & 1;
+        [
+            expand((((c >> 6) & 0x1f) << 1) | i, 6),
+            expand((((c >> 11) & 0x1f) << 1) | i, 6),
+            expand((((c >> 1) & 0x1f) << 1) | i, 6),
+        ]
+    })
 }
 
 /// PC-88VA 65536
-///
-///
-fn g6r5b5_to_rgb8(pix: &Vec<u32>) -> Vec<u8> {
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let g = ((*c & 0b111111_00000_00000) >> 10) as u8;
-        let r = ((*c & 0b000000_11111_00000) >> 5) as u8;
-        let b = ((*c & 0b000000_00000_11111) >> 0) as u8;
-        data[i + 1] = (g << 2) | (g >> 4);
-        data[i + 0] = (r << 3) | (r >> 2);
-        data[i + 2] = (b << 3) | (b >> 2);
-        i += 3;
-    }
-    data
+fn g6r5b5_to_rgb8(pix: &[u32]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        [
+            expand((c >> 5) & 0x1f, 5),
+            expand((c >> 10) & 0x3f, 6),
+            expand(c & 0x1f, 5),
+        ]
+    })
 }
 
 /// PC-88VA 256
-///
-///
-fn g3r3b2_to_rgb8(pix: &Vec<u32>) -> Vec<u8> {
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let g = ((*c & 0b111_000_00) >> 5) as u8;
-        let r = ((*c & 0b000_111_00) >> 2) as u8;
-        let b = ((*c & 0b000_000_11) >> 0) as u8;
-        data[i + 0] = (r << 5) | (r << 3) | (r >> 1);
-        data[i + 1] = (g << 5) | (g << 3) | (g >> 1);
-        data[i + 2] = (b << 6) | (b << 4) | (b << 2) | b;
-        i += 3;
-    }
-    data
+fn g3r3b2_to_rgb8(pix: &[u32]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        [
+            expand((c >> 2) & 0x7, 3),
+            expand((c >> 5) & 0x7, 3),
+            expand(c & 0x3, 2),
+        ]
+    })
 }
 
-/// PC-88VA 4096
-///
-///
-fn g4r4b4_to_rgb8(pix: &Vec<u32>) -> Vec<u8> {
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let g = ((*c & 0b1111_0000_0000) >> 8) as u8;
-        let r = ((*c & 0b0000_1111_0000) >> 4) as u8;
-        let b = ((*c & 0b0000_0000_1111) >> 0) as u8;
-        data[i + 0] = (r << 4) | r;
-        data[i + 1] = (g << 4) | g;
-        data[i + 2] = (b << 4) | b;
-        i += 3;
-    }
-    data
+/// PC-88VA 4096, GP 4096
+fn g4r4b4_to_rgb8(pix: &[u32]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        [
+            expand((c >> 4) & 0xf, 4),
+            expand((c >> 8) & 0xf, 4),
+            expand(c & 0xf, 4),
+        ]
+    })
 }
 
 /// GP 24bit full color
-///
-///
-fn g8r8b8_to_rgb8(pix: &Vec<u32>) -> Vec<u8> {
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-    for c in pix.iter() {
-        let g = ((*c & 0xff_00_00) >> 16) as u8;
-        let r = ((*c & 0x00_ff_00) >> 8) as u8;
-        let b = ((*c & 0x00_00_ff) >> 0) as u8;
-        data[i + 0] = r;
-        data[i + 1] = g;
-        data[i + 2] = b;
-        i += 3;
-    }
-    data
+fn g8r8b8_to_rgb8(pix: &[u32]) -> Vec<u8> {
+    to_rgb8_with(pix, |c| {
+        [
+            ((c >> 8) & 0xff) as u8,
+            ((c >> 16) & 0xff) as u8,
+            (c & 0xff) as u8,
+        ]
+    })
 }
 
 /// GP index color palette
-///
-///
-fn grb_to_rgb8(pix: &Vec<u32>, bits: u8) -> Vec<u8> {
-    let full = (1 << bits) as u32 - 1;
-    let u = 255.0f32 / full as f32;
-
-    let shift_g = bits * 2;
-    let shift_r = bits * 1;
-    let shift_b = bits * 0;
-    let mask_g = full << shift_g;
-    let mask_r = full << shift_r;
-    let mask_b = full << shift_b;
-
-    let mut data = vec![0u8; pix.len() * 3];
-    let mut i = 0;
-
-    for c in pix.iter() {
-        let g = ((*c & mask_g) >> shift_g) as u8;
-        let r = ((*c & mask_r) >> shift_r) as u8;
-        let b = ((*c & mask_b) >> shift_b) as u8;
-        data[i + 0] = (r as f32 * u) as u8;
-        data[i + 1] = (g as f32 * u) as u8;
-        data[i + 2] = (b as f32 * u) as u8;
-        i += 3;
-    }
-    data
+fn grb_to_rgb8(pix: &[u32], bits: u8) -> Vec<u8> {
+    let bits = bits as u32;
+    let mask = (1u32 << bits) - 1;
+    to_rgb8_with(pix, |c| {
+        [
+            expand((c >> bits) & mask, bits),
+            expand((c >> (bits * 2)) & mask, bits),
+            expand(c & mask, bits),
+        ]
+    })
 }
 
-///
-///
-///
-fn apply_pal(hd: &Header, rawpix: &Vec<u32>, rawpal: &Vec<u32>) -> Vec<u8> {
+fn apply_pal(hd: &Header, pix: &[u32], pal: &[u32]) -> Vec<u8> {
     let palpix = match hd.palbits {
-        0 => g5r5b5i1_to_rgb8(&rawpal),
-        _ => grb_to_rgb8(&rawpal, hd.palbits),
+        0 => g5r5b5i1_to_rgb8(pal),
+        _ => grb_to_rgb8(pal, hd.palbits),
     };
-    index_to_rgb8(&rawpix, &palpix)
+    index_to_rgb8(pix, &palpix)
 }
 
-///
-///
-///
-fn raw_to_rgb8(hd: &Header, pix: &Vec<u32>, pal: &Vec<u32>) -> Vec<u8> {
-    let mtype = MType::from_header(&hd).unwrap();
+fn raw_to_rgb8(hd: &Header, pix: &[u32], pal: &[u32]) -> Vec<u8> {
+    // decode() 経由なら組み合わせは検証済み。
+    // 手組みの Header で対応外の組み合わせが来たら panic する。
+    let mtype = MType::from_header(hd).expect("unsupported machine type / bpp");
     match mtype {
-        MType::X68(4) => apply_pal(&hd, pix, &pal),
-        MType::X68(8) => apply_pal(&hd, &pix, &pal),
-        MType::X68(15) => g5r5b5_to_rgb8(&pix),
-        MType::X68(16) => g5r5b5i1_to_rgb8(&pix),
+        MType::X68(4) | MType::X68(8) => apply_pal(hd, pix, pal),
+        MType::X68(15) => g5r5b5_to_rgb8(pix),
+        MType::X68(16) => g5r5b5i1_to_rgb8(pix),
 
-        MType::PC88(8) => g3r3b2_to_rgb8(&pix),
-        MType::PC88(12) => g4r4b4_to_rgb8(&pix),
-        MType::PC88(16) => g6r5b5_to_rgb8(&pix),
+        MType::PC88(8) => g3r3b2_to_rgb8(pix),
+        MType::PC88(12) => g4r4b4_to_rgb8(pix),
+        MType::PC88(16) => g6r5b5_to_rgb8(pix),
 
-        MType::FMT(15) => g5r5b5_to_rgb8(&pix),
+        MType::FMT(15) => g5r5b5_to_rgb8(pix),
 
-        MType::MAC(15) => r5g5b5_to_rgb8(&pix),
+        MType::MAC(15) => r5g5b5_to_rgb8(pix),
 
-        MType::GP(4) => apply_pal(&hd, &pix, &pal),
-        MType::GP(8) => apply_pal(&hd, &pix, &pal),
-        MType::GP(12) => g4r4b4_to_rgb8(&pix),
-        MType::GP(15) => g5r5b5_to_rgb8(&pix),
-        MType::GP(16) => g5r5b5i1_to_rgb8(&pix),
-        MType::GP(24) => g8r8b8_to_rgb8(&pix),
+        MType::GP(4) | MType::GP(8) => apply_pal(hd, pix, pal),
+        MType::GP(12) => g4r4b4_to_rgb8(pix),
+        MType::GP(15) => g5r5b5_to_rgb8(pix),
+        MType::GP(16) => g5r5b5i1_to_rgb8(pix),
+        MType::GP(24) => g8r8b8_to_rgb8(pix),
 
-        _ => panic!(),
+        _ => unreachable!("validated by MType::new"),
     }
 }
 
 /////////////////////////////////////////////////////////////////////////////
-
-///
-///
-///
 
 #[derive(Debug)]
 pub struct RawPIC {
@@ -519,15 +485,20 @@ impl RawPIC {
 
 /////////////////////////////////////////////////////////////////////////////
 
-use bitstream_io::BitRead;
 pub trait BitReadExt: BitRead {
     fn read_until(&mut self, sentinel: u8) -> Result<Vec<u8>, io::Error> {
         let mut buf: Vec<u8> = Vec::new();
         loop {
             let value = self.read_var::<u8>(8)?;
-            match value {
-                value if value == sentinel => break Ok(buf),
-                _ => buf.push(value),
+            if value == sentinel {
+                break Ok(buf);
+            }
+            buf.push(value);
+            if buf.len() > MAX_COMMENT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "comment too long",
+                ));
             }
         }
     }
@@ -540,10 +511,7 @@ pub trait BitReadExt: BitRead {
     }
 }
 
-use std::io::Read;
-use bitstream_io::Endianness;
-use bitstream_io::BitReader;
-impl<R: Read, E: Endianness> BitReadExt for BitReader<R, E> {}
+impl<R: io::Read, E: Endianness> BitReadExt for BitReader<R, E> {}
 
 pub trait FromBitStreamExt {
     /// Error generated during parsing, such as `io::Error`
@@ -556,14 +524,13 @@ pub trait FromBitStreamExt {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-use bitstream_io::BitWrite;
 
 fn bit_length(n: u32) -> u32 {
     if n == 0 { 0 } else { 32 - n.leading_zeros() }
 }
 
 pub trait BitWriteExt: BitWrite {
-     fn write_wyle(&mut self, n: u32) -> io::Result<()> {
+    fn write_wyle(&mut self, n: u32) -> io::Result<()> {
         let bits = bit_length(n + 1) - 1;
         let lead = (1u32 << bits) - 1;
         self.write_var::<u32>(bits, lead ^ 1)?;
@@ -572,7 +539,7 @@ pub trait BitWriteExt: BitWrite {
     }
 }
 
-
+impl<W: io::Write, E: Endianness> BitWriteExt for BitWriter<W, E> {}
 
 /////////////////////////////////////////////////////////////////////////////
 
@@ -594,8 +561,8 @@ impl<T: Default + PartialEq + Copy> ColorCache<T> {
         };
         for i in 0..128 {
             let i = i as u8;
-            cc.next[i as usize] = (i.wrapping_sub(1) & 127) as u8;
-            cc.prev[i as usize] = (i.wrapping_add(1) & 127) as u8;
+            cc.next[i as usize] = i.wrapping_sub(1) & 127;
+            cc.prev[i as usize] = i.wrapping_add(1) & 127;
         }
         cc
     }
@@ -613,6 +580,7 @@ impl<T: Default + PartialEq + Copy> ColorCache<T> {
         self.color[i]
     }
 
+    #[allow(dead_code)] // エンコード実装で使う
     pub fn check(&mut self, color: T) -> Option<u8> {
         for (i, c) in self.color.iter().enumerate() {
             if *c == color {
@@ -658,23 +626,30 @@ mod tests {
                 hit += 1;
             }
         }
-        dbg!(cc.get(42));
-        dbg!(cc.get(127));
-        dbg!(hit);
         assert_eq!(cc.get(42), 124);
         assert_eq!(cc.get(127), 104);
         assert_eq!(hit, 455);
     }
-
-    use bitstream_io::BigEndian;
-    use bitstream_io::BitReader;
 
     #[test]
     fn wyle_code_works() {
         let bytes: &[u8] = &[0b1110_1111];
         let mut r = BitReader::endian(bytes, BigEndian);
         assert_eq!(r.read_wyle().unwrap(), 30);
-        assert!(r.read_bit().is_err());  // no more bits to read
+        assert!(r.read_bit().is_err()); // no more bits to read
     }
 
+    #[test]
+    fn wyle_write_read_roundtrip() {
+        for n in [1u32, 2, 3, 4, 7, 8, 15, 16, 30, 31, 32, 100, 1000, 65535] {
+            let mut out = Vec::new();
+            {
+                let mut w = BitWriter::endian(&mut out, BigEndian);
+                w.write_wyle(n).unwrap();
+                w.byte_align().unwrap();
+            }
+            let mut r = BitReader::endian(&out[..], BigEndian);
+            assert_eq!(r.read_wyle().unwrap(), n, "n={n}");
+        }
+    }
 }

@@ -1,13 +1,9 @@
 //! PICデコードのテスト。
 //!
 //! フィクスチャは手書きのビット列で組み立てる（エンコーダがまだ無いため）。
-//! Python版 x68pic で確認済みの挙動を正とし、現状と食い違うものは
-//! `#[ignore = "known issue: ..."]` として残してある。
-//! 修正したら ignore を外すこと。
-//!
-//! なお `BitWriteExt::write_wyle` は `BitWriter` への impl が無く呼べないため、
-//! ここではテスト側で wyle 符号を直接書いている。impl が入ったら
-//! write_wyle のラウンドトリップテストも追加すること。
+//! Python版 x68pic で確認済みの挙動を正とする。
+//! wyle 符号はフィクスチャ側でも直接書いている
+//! （write_wyle のラウンドトリップは lib.rs の単体テスト側）。
 
 use bitstream_io::{BigEndian, BitReader, BitWrite, BitWriter};
 use x68pic::{BitReadExt, decode};
@@ -170,7 +166,6 @@ fn empty_and_truncated_input_is_error() {
 }
 
 #[test]
-#[ignore = "known issue: コメントは Shift_JIS だが UTF-8 として lossy デコードされる"]
 fn header_comment_shift_jis() {
     let mut spec = PicSpec::new(X68, 15, 1, 1);
     // 「温玉奉行」の Shift_JIS
@@ -181,7 +176,6 @@ fn header_comment_shift_jis() {
 }
 
 #[test]
-#[ignore = "known issue: 先頭に 0xE5 が付いたPIC（削除ファイルの痕跡）を救済できない"]
 fn header_e5_prefix_rescue() {
     let buf = PicSpec::new(X68, 15, 1, 1).build(&[G5_RED]);
     let mut prefixed = vec![0xe5];
@@ -334,7 +328,6 @@ fn decode_chain_out_of_bounds_is_skipped() {
 }
 
 #[test]
-#[ignore = "known issue: 最終区画の長さが画像を超えると clamp 後に範囲外書き込みで panic する"]
 fn decode_length_overshoot_does_not_panic() {
     // 2x1 で最終区画が 1 ピクセル分長い（壊れたデータ）
     let mut out = Vec::new();
@@ -370,7 +363,8 @@ fn decode_x68_4bit_palette() {
     let pic = decode(&buf).unwrap();
     assert_eq!(pic.pixel, vec![0, 1, 2]);
     assert_eq!(pic.palette.len(), 16);
-    assert_eq!(pic.to_rgb8(), vec![0, 0, 0, 255, 255, 255, 255, 0, 0]);
+    // 輝度ビット i=1 は全チャネルに効くので、赤でも G/B が 4 になる
+    assert_eq!(pic.to_rgb8(), vec![0, 0, 0, 255, 255, 255, 255, 4, 4]);
 }
 
 #[test]
@@ -382,7 +376,7 @@ fn decode_x68_8bit_palette() {
     let buf = spec.build(&[255, 0]);
     let pic = decode(&buf).unwrap();
     assert_eq!(pic.palette.len(), 256);
-    assert_eq!(pic.to_rgb8(), vec![0, 0, 255, 0, 0, 0]);
+    assert_eq!(pic.to_rgb8(), vec![4, 4, 255, 0, 0, 0]);
 }
 
 #[test]
@@ -395,7 +389,6 @@ fn decode_x68_16bit_pixels() {
 }
 
 #[test]
-#[ignore = "known issue: 輝度ビットの展開が Python版（6bit相当）と違う。i=1,r=0 は 4 のはずが 0"]
 fn rgb_x68_16bit_intensity_bit() {
     // r=0,i=1 / r=31,i=0 / r=31,i=1
     let pixels = vec![
@@ -405,11 +398,10 @@ fn rgb_x68_16bit_intensity_bit() {
     ];
     let buf = PicSpec::new(X68, 16, 3, 1).build(&pixels);
     let pic = decode(&buf).unwrap();
-    assert_eq!(pic.to_rgb8(), vec![4, 4, 4, 251, 0, 0, 255, 0, 0]);
+    assert_eq!(pic.to_rgb8(), vec![4, 4, 4, 251, 0, 0, 255, 4, 4]);
 }
 
 #[test]
-#[ignore = "known issue: 5/6bit の 8bit 展開がビット複製で、Python版の丸めと ±1 ずれる"]
 fn rgb_expansion_matches_python_rounding() {
     // g5 の r=3 は round(3/31*255)=25（ビット複製では 24）
     let buf = PicSpec::new(X68, 15, 1, 1).build(&[0b00000_00011_00000]);
@@ -457,7 +449,6 @@ fn decode_pc88_8bit_pixels() {
 }
 
 #[test]
-#[ignore = "known issue: PC-88VA 256色の 3bit 展開式が間違っている（r=1 は 36 のはずが 40）"]
 fn rgb_pc88_8bit() {
     let pixels = vec![0b000_001_00, 0b001_000_00, 0b000_000_01, 0xff];
     let buf = PicSpec::new(PC88, 8, 4, 1).build(&pixels);
@@ -469,7 +460,6 @@ fn rgb_pc88_8bit() {
 }
 
 #[test]
-#[ignore = "known issue: PC-88VA mode2（bpp16 で縦2倍の256色）が未対応"]
 fn decode_pc88_mode2() {
     // 8x4 のヘッダで、中身は 8x8 の 256色画像を 16bit 列に詰めたもの
     let mut spec = PicSpec::new(PC88, 16, 8, 4);
@@ -480,8 +470,8 @@ fn decode_pc88_mode2() {
     let pic = decode(&buf).unwrap();
     assert_eq!(pic.header.height, 8);
     assert_eq!(pic.pixel.len(), 64);
-    assert_eq!(pic.pixel[0], 0);
-    assert_eq!(pic.pixel[8], 1);
+    // バイト列をそのまま 8 幅で読み直すので 0..64 が並ぶ
+    assert_eq!(pic.pixel, (0..64).collect::<Vec<u32>>());
 }
 
 #[test]
@@ -524,7 +514,6 @@ fn decode_gp_indexed_palbits8() {
 }
 
 #[test]
-#[ignore = "known issue: GP palbits=0 のパレット（g5r5b5i1 の16bit）が 0bit 読みになって全部ずれる"]
 fn decode_gp_indexed_palbits0() {
     let mut pal = vec![0u32; 16];
     pal[1] = (G5_WHITE << 1) | 1;
@@ -538,7 +527,6 @@ fn decode_gp_indexed_palbits0() {
 }
 
 #[test]
-#[ignore = "known issue: GP パレットの展開が切り捨てで、palbits=3 の白が 254 になる"]
 fn rgb_gp_palette_rounding() {
     let mut pal = vec![0u32; 16];
     pal[1] = 0b111_111_111; // palbits=3 の白
@@ -554,7 +542,6 @@ fn rgb_gp_palette_rounding() {
 // 壊れたヘッダ
 
 #[test]
-#[ignore = "known issue: 対応外の機種×bpp（X68 bpp12 等）が decode を通って to_rgb8 で panic する"]
 fn unsupported_machine_bpp_is_error() {
     let buf = PicSpec::new(X68, 12, 1, 1).build(&[0]);
     assert!(decode(&buf).is_err());
@@ -563,7 +550,6 @@ fn unsupported_machine_bpp_is_error() {
 }
 
 #[test]
-#[ignore = "known issue: 巨大な寸法で width*height が i32 で溢れて panic する"]
 fn huge_dimensions_is_error() {
     let mut spec = PicSpec::new(X68, 15, 65535, 65535);
     spec.width = 65535;
@@ -584,7 +570,6 @@ fn huge_dimensions_is_error() {
 }
 
 #[test]
-#[ignore = "known issue: 幅・高さ 0 がエラーにならない"]
 fn zero_dimensions_is_error() {
     let mut out = Vec::new();
     {
@@ -602,7 +587,6 @@ fn zero_dimensions_is_error() {
 }
 
 #[test]
-#[ignore = "known issue: GP palbits>8 が未検証で色が化ける"]
 fn gp_palbits_over_8_is_error() {
     let mut spec = PicSpec::new(GP, 4, 1, 1);
     spec.gp = Some((-1, -1, 1, 1, Some(9)));

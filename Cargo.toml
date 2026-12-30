@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 bitstream-io = "4.10.0"
+encoding_rs = "0.8"
