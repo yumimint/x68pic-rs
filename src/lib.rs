@@ -97,12 +97,6 @@ where
     Ok(pal)
 }
 
-// def _encode_length(write_bit: Callable, x: int):
-//     bits = (x + 1).bit_length() - 1  # 2進数での桁数計算
-//     lead = (1 << bits) - 1
-//     write_bit(bits, lead ^ 1)
-//     write_bit(bits, x - lead)
-
 #[inline]
 fn unravel_index(i: i32, w: u16) -> (i32, i32) {
     (i % (w as i32), i / (w as i32))
@@ -562,6 +556,25 @@ pub trait FromBitStreamExt {
 }
 
 /////////////////////////////////////////////////////////////////////////////
+use bitstream_io::BitWrite;
+
+fn bit_length(n: u32) -> u32 {
+    if n == 0 { 0 } else { 32 - n.leading_zeros() }
+}
+
+pub trait BitWriteExt: BitWrite {
+     fn write_wyle(&mut self, n: u32) -> io::Result<()> {
+        let bits = bit_length(n + 1) - 1;
+        let lead = (1u32 << bits) - 1;
+        self.write_var::<u32>(bits, lead ^ 1)?;
+        self.write_var::<u32>(bits, n - lead)?;
+        Ok(())
+    }
+}
+
+
+
+/////////////////////////////////////////////////////////////////////////////
 
 #[derive(Debug)]
 struct ColorCache<T: Default + PartialEq + Copy> {
@@ -652,4 +665,16 @@ mod tests {
         assert_eq!(cc.get(127), 104);
         assert_eq!(hit, 455);
     }
+
+    use bitstream_io::BigEndian;
+    use bitstream_io::BitReader;
+
+    #[test]
+    fn wyle_code_works() {
+        let bytes: &[u8] = &[0b1110_1111];
+        let mut r = BitReader::endian(bytes, BigEndian);
+        assert_eq!(r.read_wyle().unwrap(), 30);
+        assert!(r.read_bit().is_err());  // no more bits to read
+    }
+
 }
