@@ -69,7 +69,7 @@ enum UserEvent {
     Finished,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Pause {
     Unset,
     Forever,
@@ -521,6 +521,10 @@ fn collect_dir(dir: &Path, found: &mut Vec<PathBuf>) {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I: Iterator<Item = String>>(argv: I) -> Result<Args, String> {
     let mut args = Args {
         paths: Vec::new(),
         step: 1.0,
@@ -531,7 +535,7 @@ fn parse_args() -> Result<Args, String> {
         shuffle: false,
         linear: false,
     };
-    let mut iter = std::env::args().skip(1).peekable();
+    let mut iter = argv.peekable();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--step" => {
@@ -677,6 +681,26 @@ mod tests {
         let found = collect_pic_paths(std::slice::from_ref(&dir));
         assert_eq!(found.len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pause_before_path() {
+        // --pause をパスより前に置いても、パスを秒数として読まない
+        let args = parse_args_from(["--pause", "somewhere"].map(String::from).into_iter()).unwrap();
+        assert_eq!(args.pause, Pause::Forever);
+        assert_eq!(args.paths, [PathBuf::from("somewhere")]);
+
+        let args = parse_args_from(
+            ["--pause", "2.5", "somewhere"]
+                .map(String::from)
+                .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.pause, Pause::Seconds(2.5));
+        assert_eq!(args.paths, [PathBuf::from("somewhere")]);
+
+        let args = parse_args_from(["somewhere", "--pause"].map(String::from).into_iter()).unwrap();
+        assert_eq!(args.pause, Pause::Forever);
     }
 
     #[test]
