@@ -2,6 +2,12 @@
 name = "x68pic"
 version = "0.1.0"
 edition = "2024"
+description = "Sharp X68000 PIC image decoder and encoder for Rust"
+license = "MIT"
+repository = "https://github.com/yumimint/x68pic-rs"
+readme = "README.md"
+keywords = ["x68000", "pic", "image", "decoder", "encoder"]
+categories = ["multimedia::images", "encoding"]
 
 [dependencies]
 bitstream-io = "4.10.0"

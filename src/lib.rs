@@ -1,3 +1,17 @@
+//! Sharp X68000 の PIC 画像フォーマットのデコーダ／エンコーダ。
+//!
+//! X68000、PC-88VA、FM-TOWNS、Mac、汎用 GP の全機種に対応します。
+//!
+//! ```rust
+//! // RGB8 画像を X68000 15bit PIC にエンコードして読み戻す
+//! let rgb = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+//! let bytes = x68pic::encode_rgb8(2, 2, &rgb, 0, 15, "test").unwrap();
+//! let pic = x68pic::decode(&bytes).unwrap();
+//! assert_eq!(pic.header.width, 2);
+//! assert_eq!(pic.header.comment, "test");
+//! assert_eq!(pic.to_rgb8(), rgb);
+//! ```
+
 use std::error::Error;
 use std::fmt;
 use std::io;
