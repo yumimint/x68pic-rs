@@ -12,6 +12,8 @@
 //! assert_eq!(pic.to_rgb8(), rgb);
 //! ```
 
+pub mod ut;
+
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -29,6 +31,8 @@ pub const MAX_COMMENT_BYTES: usize = 1024 * 1024;
 pub enum PICError {
     IoError(io::Error),
     Invalid(String),
+    /// progress コールバックが ControlFlow::Break を返して中断した
+    Cancelled,
 }
 
 impl fmt::Display for PICError {
@@ -36,6 +40,7 @@ impl fmt::Display for PICError {
         match self {
             Self::IoError(e) => write!(f, "IO error: {}", e),
             Self::Invalid(s) => write!(f, "Invalid: {}", s),
+            Self::Cancelled => write!(f, "Cancelled"),
         }
     }
 }
@@ -119,12 +124,60 @@ fn unravel_index(i: i32, w: u16) -> (i32, i32) {
     (i % (w as i32), i / (w as i32))
 }
 
-pub fn decode(buf: &[u8]) -> Result<RawPIC, PICError> {
+/// PIC ファイルのヘッダだけを読み出す。
+///
+/// PC-88VA mode2 でもヘッダ記載のまま（bpp16・縦は半分）返す。
+/// `decode` の結果では縦2倍・bpp8 に正規化される点に注意。
+pub fn header(buf: &[u8]) -> Result<Header, PICError> {
+    let buf = strip_e5_prefix(buf);
+    let mut r = BitReader::endian(buf, BigEndian);
+    Header::from_reader(&mut r)
+}
+
+fn strip_e5_prefix(buf: &[u8]) -> &[u8] {
     // 削除ファイルの痕跡などで先頭に 0xE5 が付いたPICを救済する
-    let buf = match buf {
+    match buf {
         [0xe5, b'P', b'I', b'C', ..] => &buf[1..],
         _ => buf,
-    };
+    }
+}
+
+pub fn decode(buf: &[u8]) -> Result<RawPIC, PICError> {
+    decode_inner(buf, 0, None)
+}
+
+/// 進捗コールバック付きでデコードする。ビューアの逐次表示用。
+///
+/// コールバックには `(header, palette, pixels, done)` が渡る。
+/// `pixels` は画像全体の色コード列で、`done` ピクセル目まで確定している
+/// （連鎖点により、それより先が既に書かれている場合もある）。
+/// 呼び出し間隔は `progress_step` ピクセルごと（0 なら横幅ごと）。
+/// 最初に `done=0`、最後に `done=width*height` でも呼ばれる。
+///
+/// コールバックが `ControlFlow::Break(())` を返すと中断し、
+/// `Err(PICError::Cancelled)` を返す。
+///
+/// PC-88VA mode2 では、コールバック時点の header/pixels は
+/// 詰め直し前（bpp16・縦は半分）のものになる。最終結果は `decode` と同じ。
+pub fn decode_with_progress<F>(
+    buf: &[u8],
+    progress_step: usize,
+    mut progress: F,
+) -> Result<RawPIC, PICError>
+where
+    F: FnMut(&Header, &[u32], &[u32], usize) -> std::ops::ControlFlow<()>,
+{
+    decode_inner(buf, progress_step, Some(&mut progress))
+}
+
+type ProgressFn<'a> = dyn FnMut(&Header, &[u32], &[u32], usize) -> std::ops::ControlFlow<()> + 'a;
+
+fn decode_inner(
+    buf: &[u8],
+    progress_step: usize,
+    progress: Option<&mut ProgressFn<'_>>,
+) -> Result<RawPIC, PICError> {
+    let buf = strip_e5_prefix(buf);
     let mut r = BitReader::endian(buf, BigEndian);
 
     let mut hd = Header::from_reader(&mut r)?;
@@ -137,7 +190,7 @@ pub fn decode(buf: &[u8]) -> Result<RawPIC, PICError> {
         MType::GP(8) => read_palette(&mut r, 256, palette_bits(hd.palbits))?,
         _ => Vec::new(),
     };
-    let mut pixel = decode_pixel(&mut r, &hd)?;
+    let mut pixel = decode_pixel(&mut r, &hd, &palette, progress_step, progress)?;
 
     // PC-88VAの「一見64K色、実は256色」モード。
     // 16bit列をバイト列として見直し、縦2倍の256色画像にする。
@@ -164,11 +217,30 @@ fn palette_bits(palbits: u8) -> u32 {
     if palbits == 0 { 16 } else { palbits as u32 * 3 }
 }
 
-fn decode_pixel<R: BitReadExt + ?Sized>(r: &mut R, hd: &Header) -> Result<Vec<u32>, io::Error> {
+fn decode_pixel<R: BitReadExt + ?Sized>(
+    r: &mut R,
+    hd: &Header,
+    palette: &[u32],
+    progress_step: usize,
+    mut progress: Option<&mut ProgressFn<'_>>,
+) -> Result<Vec<u32>, PICError> {
     let area = hd.width as i32 * hd.height as i32;
     let mut pix = vec![0u32; area as usize];
     let mut flag = vec![false; area as usize];
     let mut cc = ColorCache::<u32>::new();
+
+    let step = if progress_step == 0 {
+        hd.width as usize
+    } else {
+        progress_step
+    };
+    let mut next_progress = step;
+    let mut last_progress = 0usize;
+    if let Some(callback) = progress.as_deref_mut()
+        && callback(hd, palette, &pix, 0).is_break()
+    {
+        return Err(PICError::Cancelled);
+    }
 
     let mut i: i32 = -1;
     let mut c = 0u32;
@@ -191,6 +263,12 @@ fn decode_pixel<R: BitReadExt + ?Sized>(r: &mut R, hd: &Header) -> Result<Vec<u3
 
         i += 1;
         if i >= area {
+            if last_progress < area as usize
+                && let Some(callback) = progress.as_deref_mut()
+                && callback(hd, palette, &pix, area as usize).is_break()
+            {
+                return Err(PICError::Cancelled);
+            }
             break Ok(pix);
         }
 
@@ -208,6 +286,19 @@ fn decode_pixel<R: BitReadExt + ?Sized>(r: &mut R, hd: &Header) -> Result<Vec<u3
         // expand chain
         if r.read_bit()? {
             decode_chain(r, i, &mut pix, &mut flag, hd)?;
+        }
+
+        if let Some(callback) = progress.as_deref_mut() {
+            let done = i as usize + 1;
+            if done >= next_progress {
+                last_progress = done;
+                if callback(hd, palette, &pix, done).is_break() {
+                    return Err(PICError::Cancelled);
+                }
+                while next_progress <= done {
+                    next_progress += step;
+                }
+            }
         }
     }
 }
@@ -500,6 +591,11 @@ impl RawPIC {
     pub fn to_rgb8(&self) -> Vec<u8> {
         raw_to_rgb8(&self.header, &self.pixel, &self.palette)
     }
+}
+
+/// 色コード列を RGB8 に変換する。progress コールバックでの途中表示用。
+pub fn pixels_to_rgb8(header: &Header, palette: &[u32], pixels: &[u32]) -> Vec<u8> {
+    raw_to_rgb8(header, pixels, palette)
 }
 
 /////////////////////////////////////////////////////////////////////////////

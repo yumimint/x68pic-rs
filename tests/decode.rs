@@ -612,3 +612,99 @@ fn wyle_read_values() {
         assert_eq!(r.read_wyle().unwrap(), n, "n={n}");
     }
 }
+
+/////////////////////////////////////////////////////////////////////////////
+// header() と progress 付きデコード
+
+#[test]
+fn header_only_read() {
+    let mut spec = PicSpec::new(X68, 15, 4, 3);
+    spec.comment = b"hello";
+    let buf = spec.build(&[0; 12]);
+    let hd = x68pic::header(&buf).unwrap();
+    assert_eq!(hd.width, 4);
+    assert_eq!(hd.height, 3);
+    assert_eq!(hd.bpp, 15);
+    assert_eq!(hd.comment, "hello");
+    // ピクセルデータが無くてもヘッダは読める
+    // ヘッダは PIC + comment + 終端3 + mode/type1 + bpp/width/height 各2 = 18 バイト
+    let hd = x68pic::header(&buf[..18]).unwrap();
+    assert_eq!(hd.width, 4);
+}
+
+#[test]
+fn decode_with_progress_calls() {
+    use std::ops::ControlFlow;
+    let pixels: Vec<u32> = (0..64).map(|i| (i * 499) % 32768).collect();
+    let buf = PicSpec::new(X68, 15, 8, 8).build(&pixels);
+
+    let mut calls: Vec<usize> = Vec::new();
+    let pic = x68pic::decode_with_progress(&buf, 0, |hd, palette, pix, done| {
+        assert_eq!(hd.width, 8);
+        assert!(palette.is_empty());
+        assert_eq!(pix.len(), 64);
+        // done まで確定している
+        assert_eq!(&pix[..done], &pixels[..done]);
+        calls.push(done);
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(pic.pixel, pixels);
+    assert_eq!(calls.first(), Some(&0));
+    assert_eq!(calls.last(), Some(&64));
+    // 単調増加
+    assert!(calls.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn decode_with_progress_step() {
+    use std::ops::ControlFlow;
+    let pixels = vec![G5_RED; 64];
+    let buf = PicSpec::new(X68, 15, 8, 8).build(&pixels);
+    let mut calls = Vec::new();
+    x68pic::decode_with_progress(&buf, 16, |_, _, _, done| {
+        calls.push(done);
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(calls.first(), Some(&0));
+    assert_eq!(calls.last(), Some(&64));
+    assert!(calls.len() <= 6, "calls={calls:?}");
+}
+
+#[test]
+fn decode_with_progress_cancel() {
+    use std::ops::ControlFlow;
+    let pixels: Vec<u32> = (0..256).map(|i| (i * 499) % 32768).collect();
+    let buf = PicSpec::new(X68, 15, 16, 16).build(&pixels);
+    let result = x68pic::decode_with_progress(&buf, 0, |_, _, _, done| {
+        if done >= 32 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert!(matches!(result, Err(x68pic::PICError::Cancelled)));
+}
+
+#[test]
+fn decode_with_progress_palette_and_rgb() {
+    use std::ops::ControlFlow;
+    let mut pal = vec![0u32; 16];
+    pal[1] = (G5_WHITE << 1) | 1;
+    let mut spec = PicSpec::new(X68, 4, 4, 4);
+    spec.palette = Some((pal, 16));
+    let buf = spec.build(&[1; 16]);
+    let mut seen_palette = false;
+    let pic = x68pic::decode_with_progress(&buf, 0, |hd, palette, pix, done| {
+        if done == 16 {
+            seen_palette = palette.len() == 16;
+            let rgb = x68pic::pixels_to_rgb8(hd, palette, pix);
+            assert_eq!(&rgb[..3], &[255, 255, 255]);
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert!(seen_palette);
+    assert_eq!(pic.to_rgb8()[..3], [255, 255, 255]);
+}
