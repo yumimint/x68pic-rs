@@ -1,6 +1,6 @@
 //! PICエンコードのテスト。decode とのラウンドトリップを中心に確認する。
 
-use x68pic::{Header, RawPIC, decode, encode, encode_rgb8};
+use x68pic::{Dither, Header, RawPIC, decode, encode, encode_rgb8, encode_rgb8_dither};
 
 const X68: u8 = 0;
 const PC88: u8 = 1;
@@ -228,8 +228,6 @@ fn encode_rgb8_intensity_bit_gray() {
 
 #[test]
 fn encode_rgb8_errors() {
-    // インデックスカラーは未対応
-    assert!(encode_rgb8(1, 1, &[0, 0, 0], X68, 8, "").is_err());
     // 長さが合わない
     assert!(encode_rgb8(2, 2, &[0, 0, 0], X68, 15, "").is_err());
     // 対応外の組み合わせ
@@ -249,4 +247,132 @@ fn roundtrip_comment_with_invalid_shift_jis_bytes() {
     let back = decode(&bytes).unwrap();
     assert_eq!(back.header.comment_raw, raw);
     assert_eq!(back.header.comment, p.header.comment);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// 減色・ディザリング
+
+/// 横方向グラデーション（RGB 3 チャネルとも変化）
+fn gradient(width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            rgb.push((x * 255 / (width - 1)) as u8);
+            rgb.push((y * 255 / (height - 1)) as u8);
+            rgb.push(((x + y) * 255 / (width + height - 2)) as u8);
+        }
+    }
+    rgb
+}
+
+fn mse(a: &[u8], b: &[u8]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+        .sum::<f64>()
+        / a.len() as f64
+}
+
+fn mean(a: &[u8]) -> f64 {
+    a.iter().map(|v| *v as f64).sum::<f64>() / a.len() as f64
+}
+
+#[test]
+fn quantize_few_colors_exact() {
+    // GP 4bit（palbits=5）なら 5bit で表せる色は正確に戻る
+    let rgb = vec![
+        255, 0, 0, //
+        0, 255, 0, //
+        0, 0, 255, //
+        255, 255, 255, //
+        0, 0, 0,
+    ];
+    let bytes = encode_rgb8(5, 1, &rgb, GP, 4, "").unwrap();
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.header.palbits, 5);
+    assert_eq!(back.palette.len(), 16);
+    assert_eq!(back.to_rgb8(), rgb);
+}
+
+#[test]
+fn quantize_gradient_256_colors() {
+    let (w, h) = (128, 64);
+    let rgb = gradient(w, h);
+    let bytes = encode_rgb8(w as u16, h as u16, &rgb, X68, 8, "").unwrap();
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.palette.len(), 256);
+    let error = mse(&back.to_rgb8(), &rgb);
+    assert!(error < 200.0, "mse={error}");
+}
+
+#[test]
+fn quantize_gradient_16_colors_dither() {
+    let (w, h) = (128, 64);
+    let rgb = gradient(w, h);
+    for dither in [Dither::None, Dither::Bayer, Dither::FloydSteinberg] {
+        let bytes = encode_rgb8_dither(w as u16, h as u16, &rgb, X68, 4, "", dither).unwrap();
+        let back = decode(&bytes).unwrap();
+        assert_eq!(back.palette.len(), 16);
+        let out = back.to_rgb8();
+        // 平均の明るさは保たれる
+        assert!(
+            (mean(&out) - mean(&rgb)).abs() < 8.0,
+            "{dither:?} mean {} vs {}",
+            mean(&out),
+            mean(&rgb)
+        );
+        assert!(
+            mse(&out, &rgb) < 3000.0,
+            "{dither:?} mse={}",
+            mse(&out, &rgb)
+        );
+    }
+}
+
+#[test]
+fn quantize_is_deterministic() {
+    let rgb = gradient(64, 64);
+    let a = encode_rgb8_dither(64, 64, &rgb, X68, 8, "", Dither::FloydSteinberg).unwrap();
+    let b = encode_rgb8_dither(64, 64, &rgb, X68, 8, "", Dither::FloydSteinberg).unwrap();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn dither_direct_color_constant_gray() {
+    // 15bit で表せない中間グレー。ディザなしは 1 色、ありは複数レベルで平均を保つ
+    let (w, h) = (64, 64);
+    let rgb = vec![128u8; w * h * 3];
+
+    let bytes = encode_rgb8(w as u16, h as u16, &rgb, X68, 15, "").unwrap();
+    let back = decode(&bytes).unwrap();
+    let unique: std::collections::HashSet<u32> = back.pixel.iter().copied().collect();
+    assert_eq!(unique.len(), 1);
+
+    for dither in [Dither::Bayer, Dither::FloydSteinberg] {
+        let bytes = encode_rgb8_dither(w as u16, h as u16, &rgb, X68, 15, "", dither).unwrap();
+        let back = decode(&bytes).unwrap();
+        let unique: std::collections::HashSet<u32> = back.pixel.iter().copied().collect();
+        assert!(unique.len() >= 2, "{dither:?} unique={}", unique.len());
+        assert!(
+            (mean(&back.to_rgb8()) - 128.0).abs() < 2.0,
+            "{dither:?} mean={}",
+            mean(&back.to_rgb8())
+        );
+    }
+}
+
+#[test]
+fn dither_direct_color_gradient() {
+    let (w, h) = (128, 64);
+    let rgb = gradient(w, h);
+    for dither in [Dither::Bayer, Dither::FloydSteinberg] {
+        let bytes = encode_rgb8_dither(w as u16, h as u16, &rgb, PC88, 8, "", dither).unwrap();
+        let back = decode(&bytes).unwrap();
+        assert!(
+            (mean(&back.to_rgb8()) - mean(&rgb)).abs() < 4.0,
+            "{dither:?} mean {} vs {}",
+            mean(&back.to_rgb8()),
+            mean(&rgb)
+        );
+    }
 }

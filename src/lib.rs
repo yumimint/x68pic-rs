@@ -638,11 +638,10 @@ pub fn encode(pic: &RawPIC) -> Result<Vec<u8>, PICError> {
     Ok(out)
 }
 
-/// RGB8 画像をダイレクトカラーの PIC にエンコードする。
+/// RGB8 画像を PIC にエンコードする（ディザリングなし）。
 ///
-/// 対応は X68 15/16bit、PC-88VA 8/12/16bit、FM-TOWNS 15bit、
-/// Mac 15bit、GP 12/15/16/24bit。インデックスカラー（減色・パレット生成）と
-/// ディザリングは未対応。GP の sx/sy は -1、aw/ah は 1 になる。
+/// インデックスカラー（X68/GP 4/8bit）はメディアンカットで減色する。
+/// GP の sx/sy は -1、aw/ah は 1、palbits は 5 になる。
 pub fn encode_rgb8(
     width: u16,
     height: u16,
@@ -650,6 +649,32 @@ pub fn encode_rgb8(
     mtype: u8,
     bpp: u16,
     comment: &str,
+) -> Result<Vec<u8>, PICError> {
+    encode_rgb8_dither(width, height, rgb, mtype, bpp, comment, Dither::None)
+}
+
+/// ディザリングの方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dither {
+    #[default]
+    None,
+    Bayer,
+    FloydSteinberg,
+}
+
+/// RGB8 画像を指定方式のディザリングで PIC にエンコードする。
+///
+/// ダイレクトカラーはチャネルごとに、インデックスカラーは
+/// メディアンカットで作ったパレットに対してディザリングする。
+/// GP インデックスカラーの palbits は 5 になる。
+pub fn encode_rgb8_dither(
+    width: u16,
+    height: u16,
+    rgb: &[u8],
+    mtype: u8,
+    bpp: u16,
+    comment: &str,
+    dither: Dither,
 ) -> Result<Vec<u8>, PICError> {
     let kind = MType::new(mtype, bpp)?;
     if rgb.len() != width as usize * height as usize * 3 {
@@ -660,12 +685,50 @@ pub fn encode_rgb8(
             height
         )));
     }
-    let pixel: Vec<u32> = rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|px| rgb8_to_code(kind, px[0], px[1], px[2]))
-        .collect::<Result<_, _>>()?;
+    let (w, h) = (width as usize, height as usize);
+
+    let (pixel, palette, palbits) = match kind {
+        MType::X68(4) | MType::X68(8) | MType::GP(4) | MType::GP(8) => {
+            let colors = 1usize << bpp;
+            let palette_rgb = median_cut_palette(rgb, colors);
+            // パレットを色コード化し、実際に表示される色で割り当てる
+            let (palette, shown): (Vec<u32>, Vec<[u8; 3]>) = palette_rgb
+                .iter()
+                .map(|&[r, g, b]| {
+                    let code = match kind {
+                        MType::GP(_) => rgb8_to_code(MType::GP(15), r, g, b).unwrap(),
+                        _ => rgb8_to_code(MType::X68(16), r, g, b).unwrap(),
+                    };
+                    let shown = match kind {
+                        MType::GP(_) => g5r5b5_to_rgb8(&[code]),
+                        _ => g5r5b5i1_to_rgb8(&[code]),
+                    };
+                    (code, [shown[0], shown[1], shown[2]])
+                })
+                .unzip();
+            let pixel = assign_palette(rgb, w, h, &shown, dither);
+            let palbits = if matches!(kind, MType::GP(_)) { 5 } else { 0 };
+            (pixel, palette, palbits)
+        }
+        _ => {
+            let bits = channel_bits(kind);
+            let dithered;
+            let src: &[u8] = if dither == Dither::None || bits == [8, 8, 8] {
+                rgb
+            } else {
+                dithered = dither_direct(rgb, w, h, bits, dither);
+                &dithered
+            };
+            let pixel: Vec<u32> = src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|px| rgb8_to_code(kind, px[0], px[1], px[2]))
+                .collect::<Result<_, _>>()?;
+            (pixel, Vec::new(), 0)
+        }
+    };
+
     let pic = RawPIC {
         header: Header {
             mtype,
@@ -677,14 +740,289 @@ pub fn encode_rgb8(
             sy: -1,
             aw: 1,
             ah: 1,
-            palbits: 0,
+            palbits,
             comment: comment.to_string(),
             ..Header::default()
         },
         pixel,
-        palette: Vec::new(),
+        palette,
     };
     encode(&pic)
+}
+
+/// ダイレクトカラー形式の RGB 各チャネルのビット数
+fn channel_bits(kind: MType) -> [u32; 3] {
+    match kind {
+        MType::X68(15) | MType::FMT(15) | MType::MAC(15) | MType::GP(15) => [5, 5, 5],
+        // 輝度ビット込みで実効 6bit
+        MType::X68(16) | MType::GP(16) => [6, 6, 6],
+        MType::PC88(8) => [3, 3, 2],
+        MType::PC88(12) | MType::GP(12) => [4, 4, 4],
+        MType::PC88(16) => [5, 6, 5],
+        MType::GP(24) => [8, 8, 8],
+        _ => [8, 8, 8],
+    }
+}
+
+const BAYER4: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+fn bayer_threshold(x: usize, y: usize) -> f32 {
+    (BAYER4[y % 4][x % 4] as f32 + 0.5) / 16.0
+}
+
+/// ダイレクトカラー用にチャネルごとに量子化＋ディザリングし、
+/// 量子化後のレベルを 8bit に展開して返す
+fn dither_direct(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    bits: [u32; 3],
+    dither: Dither,
+) -> Vec<u8> {
+    let mut out = vec![0u8; rgb.len()];
+    for ch in 0..3 {
+        let max = ((1u32 << bits[ch]) - 1) as f32;
+        let step = 255.0 / max;
+        match dither {
+            Dither::Bayer => {
+                for y in 0..height {
+                    for x in 0..width {
+                        let i = (y * width + x) * 3 + ch;
+                        let level = (rgb[i] as f32 / 255.0 * max + bayer_threshold(x, y)).floor();
+                        let level = level.clamp(0.0, max) as u32;
+                        out[i] = expand(level, bits[ch]);
+                    }
+                }
+            }
+            Dither::FloydSteinberg => {
+                let mut buf: Vec<f32> = (0..width * height)
+                    .map(|p| rgb[p * 3 + ch] as f32)
+                    .collect();
+                for y in 0..height {
+                    for x in 0..width {
+                        let p = y * width + x;
+                        let old = buf[p];
+                        let new = (old / step).round_ties_even().clamp(0.0, max) * step;
+                        out[p * 3 + ch] = new.round_ties_even().clamp(0.0, 255.0) as u8;
+                        let error = old - new;
+                        if error == 0.0 {
+                            continue;
+                        }
+                        if x + 1 < width {
+                            buf[p + 1] += error * 7.0 / 16.0;
+                        }
+                        if y + 1 < height {
+                            if x > 0 {
+                                buf[p + width - 1] += error * 3.0 / 16.0;
+                            }
+                            buf[p + width] += error * 5.0 / 16.0;
+                            if x + 1 < width {
+                                buf[p + width + 1] += error / 16.0;
+                            }
+                        }
+                    }
+                }
+            }
+            Dither::None => unreachable!(),
+        }
+    }
+    out
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// メディアンカットによるパレット生成と割り当て
+fn median_cut_palette(rgb: &[u8], colors: usize) -> Vec<[u8; 3]> {
+    // ユニーク色と出現数
+    let mut counts: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+    for px in rgb.as_chunks::<3>().0 {
+        *counts.entry(*px).or_default() += 1;
+    }
+    let mut unique: Vec<([u8; 3], u32)> = counts.into_iter().collect();
+    // 決定的な順序にする（出現数の多い順、同数は色順）
+    unique.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    if unique.len() <= colors {
+        let mut palette: Vec<[u8; 3]> = unique.into_iter().map(|(c, _)| c).collect();
+        palette.resize(colors, [0, 0, 0]);
+        return palette;
+    }
+
+    struct ColorBox {
+        items: Vec<([u8; 3], u32)>,
+    }
+    impl ColorBox {
+        fn population(&self) -> u64 {
+            self.items.iter().map(|(_, n)| *n as u64).sum()
+        }
+        fn range(&self) -> (usize, u8) {
+            let mut best = (0, 0u8);
+            for ch in 0..3 {
+                let min = self.items.iter().map(|(c, _)| c[ch]).min().unwrap();
+                let max = self.items.iter().map(|(c, _)| c[ch]).max().unwrap();
+                if max - min > best.1 {
+                    best = (ch, max - min);
+                }
+            }
+            best
+        }
+        fn average(&self) -> [u8; 3] {
+            let total = self.population();
+            let mut sum = [0u64; 3];
+            for (c, n) in &self.items {
+                for ch in 0..3 {
+                    sum[ch] += c[ch] as u64 * *n as u64;
+                }
+            }
+            [
+                ((sum[0] + total / 2) / total) as u8,
+                ((sum[1] + total / 2) / total) as u8,
+                ((sum[2] + total / 2) / total) as u8,
+            ]
+        }
+    }
+
+    let mut boxes = vec![ColorBox { items: unique }];
+    while boxes.len() < colors {
+        // レンジ×人口が最大の箱を割る
+        let Some((index, _)) = boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.items.len() > 1 && b.range().1 > 0)
+            .max_by_key(|(_, b)| b.range().1 as u64 * b.population())
+        else {
+            break;
+        };
+        let mut color_box = boxes.remove(index);
+        let (ch, _) = color_box.range();
+        color_box
+            .items
+            .sort_by(|a, b| a.0[ch].cmp(&b.0[ch]).then(a.0.cmp(&b.0)));
+        // 人口の中央で割る
+        let half = color_box.population() / 2;
+        let mut acc = 0u64;
+        let mut split = 1;
+        for (i, (_, n)) in color_box.items.iter().enumerate() {
+            acc += *n as u64;
+            if acc >= half {
+                split = (i + 1).clamp(1, color_box.items.len() - 1);
+                break;
+            }
+        }
+        let rest = color_box.items.split_off(split);
+        boxes.push(color_box);
+        boxes.push(ColorBox { items: rest });
+    }
+
+    // 人口の多い順に並べる
+    boxes.sort_by_key(|b| std::cmp::Reverse(b.population()));
+    let mut palette: Vec<[u8; 3]> = boxes.iter().map(|b| b.average()).collect();
+    palette.resize(colors, [0, 0, 0]);
+    palette
+}
+
+fn nearest_palette(palette: &[[u8; 3]], r: f32, g: f32, b: f32) -> u32 {
+    let mut best = 0u32;
+    let mut best_distance = f32::MAX;
+    for (i, c) in palette.iter().enumerate() {
+        let dr = r - c[0] as f32;
+        let dg = g - c[1] as f32;
+        let db = b - c[2] as f32;
+        let distance = dr * dr + dg * dg + db * db;
+        if distance < best_distance {
+            best_distance = distance;
+            best = i as u32;
+        }
+    }
+    best
+}
+
+fn assign_palette(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    palette: &[[u8; 3]],
+    dither: Dither,
+) -> Vec<u32> {
+    match dither {
+        Dither::None => {
+            let mut cache: std::collections::HashMap<[u8; 3], u32> =
+                std::collections::HashMap::new();
+            rgb.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|px| {
+                    *cache.entry(*px).or_insert_with(|| {
+                        nearest_palette(palette, px[0] as f32, px[1] as f32, px[2] as f32)
+                    })
+                })
+                .collect()
+        }
+        Dither::Bayer => {
+            // Python版と同じく、量子化ステップ分だけしきい値で揺らす
+            let colors = palette.len() as f32;
+            let step = 255.0 / (colors.cbrt().round() - 1.0).max(1.0);
+            let mut pixel = Vec::with_capacity(width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    let px = &rgb[(y * width + x) * 3..][..3];
+                    let offset = (bayer_threshold(x, y) - 0.5) * step;
+                    pixel.push(nearest_palette(
+                        palette,
+                        px[0] as f32 + offset,
+                        px[1] as f32 + offset,
+                        px[2] as f32 + offset,
+                    ));
+                }
+            }
+            pixel
+        }
+        Dither::FloydSteinberg => {
+            let mut buf: Vec<[f32; 3]> = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|px| [px[0] as f32, px[1] as f32, px[2] as f32])
+                .collect();
+            let mut pixel = Vec::with_capacity(width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    let p = y * width + x;
+                    let old = buf[p];
+                    let index = nearest_palette(
+                        palette,
+                        old[0].clamp(0.0, 255.0),
+                        old[1].clamp(0.0, 255.0),
+                        old[2].clamp(0.0, 255.0),
+                    );
+                    pixel.push(index);
+                    let chosen = palette[index as usize];
+                    let error = [
+                        old[0] - chosen[0] as f32,
+                        old[1] - chosen[1] as f32,
+                        old[2] - chosen[2] as f32,
+                    ];
+                    let diffuse = |buf: &mut Vec<[f32; 3]>, q: usize, factor: f32| {
+                        for ch in 0..3 {
+                            buf[q][ch] += error[ch] * factor;
+                        }
+                    };
+                    if x + 1 < width {
+                        diffuse(&mut buf, p + 1, 7.0 / 16.0);
+                    }
+                    if y + 1 < height {
+                        if x > 0 {
+                            diffuse(&mut buf, p + width - 1, 3.0 / 16.0);
+                        }
+                        diffuse(&mut buf, p + width, 5.0 / 16.0);
+                        if x + 1 < width {
+                            diffuse(&mut buf, p + width + 1, 1.0 / 16.0);
+                        }
+                    }
+                }
+            }
+            pixel
+        }
+    }
 }
 
 /// 8bit チャネルを bits ビットに丸める
